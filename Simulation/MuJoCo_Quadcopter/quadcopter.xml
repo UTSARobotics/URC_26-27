@@ -35,10 +35,10 @@
 
     <!-- Actuators with upward thrust (+Z) and yaw reaction torque (+/-Z) -->
     <actuator>
-        <motor name="motor1" site="motor1_site" gear="0 0 25 0 0 -0.5"/>
-        <motor name="motor2" site="motor2_site" gear="0 0 25 0 0 -0.5"/>
-        <motor name="motor3" site="motor3_site" gear="0 0 25 0 0  0.5"/>
-        <motor name="motor4" site="motor4_site" gear="0 0 25 0 0  0.5"/>
+        <motor name="motor1" site="motor1_site" gear="0 0 6.5 0 0 -0.15"/>
+        <motor name="motor2" site="motor2_site" gear="0 0 6.5 0 0 -0.15"/>
+        <motor name="motor3" site="motor3_site" gear="0 0 6.5 0 0  0.15"/>
+        <motor name="motor4" site="motor4_site" gear="0 0 6.5 0 0  0.15"/>
     </actuator>
 
     <!-- Sensors mapped to imu_site -->
