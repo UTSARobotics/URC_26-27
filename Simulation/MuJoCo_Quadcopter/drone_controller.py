@@ -1,5 +1,8 @@
 import curses
+import fcntl
 import math
+import os
+import struct
 import time
 
 import ros3 as rose
@@ -9,18 +12,104 @@ from pymavlink import mavutil
 MAVLINK_CONN = "udp:127.0.0.1:14551"
 ROS_TOPIC = "aruco_detections"
 TARGET_MARKER_ID = 0
+JOY_DEVICE = "/dev/input/js0"
 
-# Manual WASD speeds (m/s and rad/s)
-XY_SPEED = 1.2
-Z_SPEED = 0.8
-YAW_RATE = math.radians(45.0)
-KEY_HOLD_TIMEOUT = 0.25  # Seconds before releasing a key zeroes velocity
+# Max Manual Speeds (m/s and rad/s)
+MAX_XY_SPEED = 2.0
+MAX_Z_SPEED = 1.2
+MAX_YAW_RATE = math.radians(60.0)
+DEADZONE = 0.12
+KEY_HOLD_TIMEOUT = 0.25
 
 # Autonomous Vision Landing Gains
 KP_XY = 0.8
 MAX_AUTO_XY = 0.6
 DESCENT_RATE = 0.25
 CENTER_TOL = 0.12
+
+# Linux Joystick ioctl constants
+JSIOCGNAME = lambda len_: 0x80006A13 | (len_ << 16)
+JSIOCGAXES = 0x80016A11
+JS_EVENT_BUTTON = 0x01
+JS_EVENT_AXIS = 0x02
+JS_EVENT_INIT = 0x80
+
+
+def apply_deadzone(val: float, dz: float = DEADZONE) -> float:
+    if abs(val) < dz:
+        return 0.0
+    sign = 1.0 if val > 0 else -1.0
+    return sign * (abs(val) - dz) / (1.0 - dz)
+
+
+class LinuxJoystick:
+    """Zero-dependency reader for /dev/input/js0 on Linux."""
+
+    def __init__(self, device: str = JOY_DEVICE):
+        self.device = device
+        self.fd = None
+        self.name = "None (Keyboard WASD)"
+        self.axes = {}
+        self.num_axes = 0
+        self.last_probe = 0.0
+        self.try_open()
+
+    def try_open(self):
+        if self.fd is not None or not os.path.exists(self.device):
+            return
+        try:
+            self.fd = os.open(self.device, os.O_RDONLY | os.O_NONBLOCK)
+            buf = bytearray(128)
+            fcntl.ioctl(self.fd, JSIOCGNAME(len(buf)), buf)
+            self.name = buf.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+            ax_buf = bytearray(1)
+            fcntl.ioctl(self.fd, JSIOCGAXES, ax_buf)
+            self.num_axes = ax_buf[0]
+            self.axes = {i: 0.0 for i in range(self.num_axes)}
+        except OSError:
+            self.close()
+
+    def close(self):
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+        self.axes.clear()
+        self.num_axes = 0
+        self.name = "None (Keyboard WASD)"
+
+    def poll(self) -> list[int]:
+        """Drain joystick events. Returns list of newly pressed button indices."""
+        now = time.monotonic()
+        if self.fd is None:
+            if now - self.last_probe >= 1.0:
+                self.last_probe = now
+                self.try_open()
+            return []
+
+        pressed_buttons = []
+        event_size = struct.calcsize("IhBB")
+        while True:
+            try:
+                raw = os.read(self.fd, event_size)
+                if len(raw) < event_size:
+                    break
+                _, value, ev_type, number = struct.unpack("IhBB", raw)
+                base_type = ev_type & ~JS_EVENT_INIT
+                if base_type == JS_EVENT_AXIS:
+                    self.axes[number] = max(-1.0, min(1.0, value / 32767.0))
+                elif base_type == JS_EVENT_BUTTON and not (ev_type & JS_EVENT_INIT):
+                    if value == 1:
+                        pressed_buttons.append(number)
+            except BlockingIOError:
+                break
+            except OSError:
+                self.close()
+                break
+
+        return pressed_buttons
 
 
 class QuadController:
@@ -30,7 +119,6 @@ class QuadController:
         if self.master.target_component == 0:
             self.master.target_component = 1
 
-        # Request EKF_STATUS_REPORT at 2 Hz just like fly_mission.py
         self.master.mav.command_long_send(
             self.master.target_system,
             self.master.target_component,
@@ -43,10 +131,11 @@ class QuadController:
 
         self.node = rose.Node("drone_controller")
         self.sub = self.node.subscriber(ROS_TOPIC)
+        self.joy = LinuxJoystick(JOY_DEVICE)
 
         # Modes: "MANUAL", "AUTO_GOTO", "AUTO_VISION_LAND"
         self.control_mode = "MANUAL"
-        self.status_msg = "Connected. Waiting for GPS/EKF lock..."
+        self.status_msg = "Connected. Press T or Gamepad [A] to Takeoff."
         self.ap_mode = "UNKNOWN"
         self.armed = False
         self.alt_m = 0.0
@@ -56,17 +145,18 @@ class QuadController:
         self.ekf_pos_ok = False
         self.gps_pos_ok = False
         self.prearm_ok = False
-        self.takeoff_stage = None  # None | "WAIT_EKF" | "WAIT_GUIDED" | "ARMING" | "CLIMBING"
+        self.takeoff_stage = None
         self.pending_takeoff_alt = 3.0
         self.last_cmd_time = 0.0
         self.climbing_until = 0.0
 
-        # Active manual velocities (decay to 0 when key is released)
+        # Active manual velocities
         self.vx = 0.0
         self.vy = 0.0
         self.vz = 0.0
         self.yaw_rate = 0.0
         self.last_key_time = 0.0
+        self.joy_active = False
 
     def set_ap_mode(self, mode_name: str):
         mapping = self.master.mode_mapping()
@@ -142,7 +232,6 @@ class QuadController:
                 if "using GPS" in msg.text:
                     self.ekf_pos_ok = True
 
-        # Poll ROS3 ArUco detections
         detections = None
         if hasattr(self.sub, "recv"):
             detections = self.sub.recv(timeout=0.0)
@@ -157,6 +246,66 @@ class QuadController:
                     break
             self.latest_marker = found
 
+    def poll_joystick(self):
+        """Read analog sticks and buttons from /dev/input/js0."""
+        pressed = self.joy.poll()
+        for btn in pressed:
+            if btn == 0:    # A / Cross -> Takeoff
+                self.start_takeoff(3.0)
+            elif btn == 1:  # B / Circle -> Land
+                self.takeoff_stage = None
+                self.control_mode = "MANUAL"
+                self.set_ap_mode("LAND")
+            elif btn == 2:  # X / Square -> Auto Goto Marker
+                self.control_mode = "AUTO_GOTO"
+                self.set_ap_mode("GUIDED")
+                self.send_local_ned_pos(2.0, 0.0, -3.0)
+                self.status_msg = "Gamepad [X]: AUTO Fly to Marker"
+            elif btn == 3:  # Y / Triangle -> Auto Vision Land
+                self.control_mode = "AUTO_VISION_LAND"
+                self.set_ap_mode("GUIDED")
+                self.status_msg = "Gamepad [Y]: AUTO Vision Land"
+            elif btn in (6, 7):  # Back / Start -> Emergency Hover
+                self.takeoff_stage = None
+                self.control_mode = "MANUAL"
+                self.vx = self.vy = self.vz = self.yaw_rate = 0.0
+                self.set_ap_mode("GUIDED")
+                self.send_body_velocity(0.0, 0.0, 0.0, 0.0)
+                self.status_msg = "Gamepad BRAKE: Holding position"
+
+        if self.joy.fd is None:
+            self.joy_active = False
+            return
+
+        # Standard Linux joydev axis mapping (Xbox/PS/Logitech):
+        # Axis 0: Left X (Yaw), Axis 1: Left Y (Throttle/Alt)
+        # Axis 3: Right X (Roll), Axis 4: Right Y (Pitch) [fallback to 2 & 3 on 4-axis sticks]
+        raw_yaw = self.joy.axes.get(0, 0.0)
+        raw_alt = self.joy.axes.get(1, 0.0)
+        if self.joy.num_axes >= 5:
+            raw_roll = self.joy.axes.get(3, 0.0)
+            raw_pitch = self.joy.axes.get(4, 0.0)
+        else:
+            raw_roll = self.joy.axes.get(2, 0.0)
+            raw_pitch = self.joy.axes.get(3, 0.0)
+
+        yaw_cmd = apply_deadzone(raw_yaw) * MAX_YAW_RATE
+        vz_cmd = apply_deadzone(raw_alt) * MAX_Z_SPEED
+        vy_cmd = apply_deadzone(raw_roll) * MAX_XY_SPEED
+        vx_cmd = -apply_deadzone(raw_pitch) * MAX_XY_SPEED
+
+        if any(abs(v) > 1e-4 for v in (vx_cmd, vy_cmd, vz_cmd, yaw_cmd)):
+            self.joy_active = True
+            self.takeoff_stage = None
+            if self.control_mode != "MANUAL":
+                self.control_mode = "MANUAL"
+                self.status_msg = "Joystick stick override -> MANUAL"
+            self.vx, self.vy, self.vz, self.yaw_rate = vx_cmd, vy_cmd, vz_cmd, yaw_cmd
+        else:
+            if self.joy_active:
+                self.vx = self.vy = self.vz = self.yaw_rate = 0.0
+            self.joy_active = False
+
     def handle_key(self, key: int) -> bool:
         """Process keypress. Returns False if user pressed ESC to quit."""
         if key == -1:
@@ -167,26 +316,24 @@ class QuadController:
         if key == 27:  # ESC
             return False
 
-        # Mode selection keys
         if key == ord("1"):
             self.control_mode = "MANUAL"
             self.vx = self.vy = self.vz = self.yaw_rate = 0.0
             self.set_ap_mode("GUIDED")
-            self.status_msg = "Switched to [1] MANUAL (WASD) mode"
+            self.status_msg = "Switched to [1] MANUAL mode"
             return True
         elif key == ord("2"):
             self.control_mode = "AUTO_GOTO"
             self.set_ap_mode("GUIDED")
             self.send_local_ned_pos(2.0, 0.0, -3.0)
-            self.status_msg = "Switched to [2] AUTO: Flying to Marker (N=2.0, E=0.0, Alt=3.0m)"
+            self.status_msg = "Switched to [2] AUTO: Flying to Marker"
             return True
         elif key == ord("3"):
             self.control_mode = "AUTO_VISION_LAND"
             self.set_ap_mode("GUIDED")
-            self.status_msg = "Switched to [3] AUTO: Vision Servoing & Precision Land"
+            self.status_msg = "Switched to [3] AUTO: Vision Land"
             return True
 
-        # Flight state commands
         if key in (ord("t"), ord("T")):
             self.start_takeoff(3.0)
             return True
@@ -200,7 +347,7 @@ class QuadController:
             self.control_mode = "MANUAL"
             self.set_ap_mode("RTL")
             return True
-        elif key == ord(" "):  # Spacebar emergency hover/brake
+        elif key == ord(" "):
             self.takeoff_stage = None
             self.control_mode = "MANUAL"
             self.vx = self.vy = self.vz = self.yaw_rate = 0.0
@@ -209,38 +356,37 @@ class QuadController:
             self.status_msg = "BRAKE: Holding position in GUIDED"
             return True
 
-        # WASD + QE + Arrow keys immediately take over MANUAL mode
         manual_override = False
         if key in (ord("w"), ord("W")):
-            self.vx, self.vy, self.vz, self.yaw_rate = XY_SPEED, 0.0, 0.0, 0.0
+            self.vx, self.vy, self.vz, self.yaw_rate = MAX_XY_SPEED * 0.6, 0.0, 0.0, 0.0
             manual_override = True
         elif key in (ord("s"), ord("S")):
-            self.vx, self.vy, self.vz, self.yaw_rate = -XY_SPEED, 0.0, 0.0, 0.0
+            self.vx, self.vy, self.vz, self.yaw_rate = -MAX_XY_SPEED * 0.6, 0.0, 0.0, 0.0
             manual_override = True
         elif key in (ord("a"), ord("A")):
-            self.vx, self.vy, self.vz, self.yaw_rate = 0.0, -XY_SPEED, 0.0, 0.0
+            self.vx, self.vy, self.vz, self.yaw_rate = 0.0, -MAX_XY_SPEED * 0.6, 0.0, 0.0
             manual_override = True
         elif key in (ord("d"), ord("D")):
-            self.vx, self.vy, self.vz, self.yaw_rate = 0.0, XY_SPEED, 0.0, 0.0
+            self.vx, self.vy, self.vz, self.yaw_rate = 0.0, MAX_XY_SPEED * 0.6, 0.0, 0.0
             manual_override = True
         elif key in (ord("q"), ord("Q")):
-            self.vx, self.vy, self.vz, self.yaw_rate = 0.0, 0.0, 0.0, -YAW_RATE
+            self.vx, self.vy, self.vz, self.yaw_rate = 0.0, 0.0, 0.0, -MAX_YAW_RATE * 0.75
             manual_override = True
         elif key in (ord("e"), ord("E")):
-            self.vx, self.vy, self.vz, self.yaw_rate = 0.0, 0.0, 0.0, YAW_RATE
+            self.vx, self.vy, self.vz, self.yaw_rate = 0.0, 0.0, 0.0, MAX_YAW_RATE * 0.75
             manual_override = True
         elif key == curses.KEY_UP:
-            self.vx, self.vy, self.vz, self.yaw_rate = 0.0, 0.0, -Z_SPEED, 0.0
+            self.vx, self.vy, self.vz, self.yaw_rate = 0.0, 0.0, -MAX_Z_SPEED * 0.7, 0.0
             manual_override = True
         elif key == curses.KEY_DOWN:
-            self.vx, self.vy, self.vz, self.yaw_rate = 0.0, 0.0, Z_SPEED, 0.0
+            self.vx, self.vy, self.vz, self.yaw_rate = 0.0, 0.0, MAX_Z_SPEED * 0.7, 0.0
             manual_override = True
 
         if manual_override:
             self.takeoff_stage = None
             if self.control_mode != "MANUAL":
                 self.control_mode = "MANUAL"
-                self.status_msg = "Manual WASD override active!"
+                self.status_msg = "Keyboard WASD override active!"
             self.last_key_time = now
 
         return True
@@ -284,11 +430,10 @@ class QuadController:
             return True
 
         if self.takeoff_stage == "CLIMBING":
-            # Send NAV_TAKEOFF once armed, and re-send every 1s until altitude rises above 0.4m
             if self.alt_m >= 0.4:
                 self.takeoff_stage = None
                 self.climbing_until = now + 2.5
-                self.status_msg = f"Climbing to {self.pending_takeoff_alt:.1f}m! WASD ready."
+                self.status_msg = f"Climbing to {self.pending_takeoff_alt:.1f}m! Sticks/WASD ready."
                 return False
 
             if now - self.last_cmd_time >= 1.0:
@@ -306,7 +451,7 @@ class QuadController:
         return False
 
     def step_control(self):
-        """Execute active control loop at 15 Hz."""
+        """Execute active control loop at 20 Hz."""
         now = time.monotonic()
 
         if self.step_takeoff_sm(now):
@@ -315,12 +460,11 @@ class QuadController:
         if not self.armed or self.ap_mode != "GUIDED":
             return
 
-        # Let NAV_TAKEOFF finish climbing before sending zero-velocity hover commands
-        if now < self.climbing_until and (now - self.last_key_time > KEY_HOLD_TIMEOUT):
+        if now < self.climbing_until and not self.joy_active and (now - self.last_key_time > KEY_HOLD_TIMEOUT):
             return
 
         if self.control_mode == "MANUAL":
-            if now - self.last_key_time > KEY_HOLD_TIMEOUT:
+            if not self.joy_active and (now - self.last_key_time > KEY_HOLD_TIMEOUT):
                 self.vx = self.vy = self.vz = self.yaw_rate = 0.0
             self.send_body_velocity(self.vx, self.vy, self.vz, self.yaw_rate)
 
@@ -365,38 +509,45 @@ def ui_loop(stdscr):
     ctrl = QuadController()
     last_tick = 0.0
 
-    while ctrl.node.ok():
-        ctrl.poll_telemetry()
+    try:
+        while ctrl.node.ok():
+            ctrl.poll_telemetry()
+            ctrl.poll_joystick()
 
-        key = stdscr.getch()
-        if not ctrl.handle_key(key):
-            break
+            key = stdscr.getch()
+            if not ctrl.handle_key(key):
+                break
 
-        now = time.monotonic()
-        if now - last_tick >= 1.0 / 15.0:
-            ctrl.step_control()
-            last_tick = now
+            now = time.monotonic()
+            if now - last_tick >= 1.0 / 20.0:
+                ctrl.step_control()
+                last_tick = now
 
-            stdscr.erase()
-            safe_addstr(stdscr, 0, 0, "=== URC Quadcopter GCS (MAVLink + ROS3) ===")
-            safe_addstr(
-                stdscr, 1, 0,
-                f"AP: {ctrl.ap_mode:<8} | Armed: {ctrl.armed} | EKF: {ctrl.ekf_pos_ok} | Alt: {ctrl.alt_m:.2f}m | Mode: {ctrl.control_mode}",
-            )
+                stdscr.erase()
+                safe_addstr(stdscr, 0, 0, "=== URC Quadcopter GCS (Linux Joydev + WASD + ROS3) ===")
+                safe_addstr(
+                    stdscr, 1, 0,
+                    f"AP: {ctrl.ap_mode:<8} | Armed: {ctrl.armed} | Alt: {ctrl.alt_m:.2f}m | Mode: {ctrl.control_mode}",
+                )
+                safe_addstr(
+                    stdscr, 2, 0,
+                    f"Joy: {ctrl.joy.name[:38]} | Cmd: vx={ctrl.vx:+.1f} vy={ctrl.vy:+.1f} vz={ctrl.vz:+.1f}",
+                )
 
-            if ctrl.latest_marker:
-                mid, mx, my, mz = ctrl.latest_marker
-                safe_addstr(stdscr, 2, 0, f"ArUco ID {mid}: x={mx:+.2f}m y={my:+.2f}m z={mz:.2f}m")
-            else:
-                safe_addstr(stdscr, 2, 0, "ArUco: None")
+                if ctrl.latest_marker:
+                    mid, mx, my, mz = ctrl.latest_marker
+                    safe_addstr(stdscr, 3, 0, f"ArUco ID {mid}: x={mx:+.2f}m y={my:+.2f}m z={mz:.2f}m")
+                else:
+                    safe_addstr(stdscr, 3, 0, "ArUco: None")
 
-            safe_addstr(stdscr, 4, 0, "Modes: [1] MANUAL (WASD)  [2] AUTO Goto Marker  [3] AUTO Vision Land")
-            safe_addstr(stdscr, 5, 0, "Move : W/S Fwd/Back | A/D Left/Right | Q/E Yaw | Up/Dn Alt | SPACE Brake")
-            safe_addstr(stdscr, 6, 0, "Act  : T Takeoff | L Land | R RTL | ESC Quit")
-            safe_addstr(stdscr, 8, 0, f"Status: {ctrl.status_msg}")
-            stdscr.refresh()
+                safe_addstr(stdscr, 5, 0, "Modes: [1] MANUAL  [2/X] AUTO Goto Marker  [3/Y] AUTO Vision Land")
+                safe_addstr(stdscr, 6, 0, "Act  : [T/A] Takeoff  [L/B] Land  [R] RTL  [SPACE/Start] Brake  [ESC] Quit")
+                safe_addstr(stdscr, 8, 0, f"Status: {ctrl.status_msg}")
+                stdscr.refresh()
 
-        time.sleep(0.01)
+            time.sleep(0.01)
+    finally:
+        ctrl.joy.close()
 
 
 if __name__ == "__main__":
