@@ -1,12 +1,12 @@
 import cv2
-import numpy as np
 
 dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
-marker_img = cv2.aruco.generateImageMarker(dictionary, 0, 200)
 
-# Add a white quiet-zone border so OpenCV can detect the outer black square
-padded = cv2.copyMakeBorder(
-    marker_img, 40, 40, 40, 40, cv2.BORDER_CONSTANT, value=255
-)
-cv2.imwrite("aruco_id0.png", padded)
-print("Saved aruco_id0.png")
+for marker_id in range(4):
+    marker_img = cv2.aruco.generateImageMarker(dictionary, marker_id, 200)
+    padded = cv2.copyMakeBorder(
+        marker_img, 40, 40, 40, 40, cv2.BORDER_CONSTANT, value=255
+    )
+    filename = f"aruco_id{marker_id}.png"
+    cv2.imwrite(filename, padded)
+    print(f"Saved {filename}")

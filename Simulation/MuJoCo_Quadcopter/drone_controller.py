@@ -11,21 +11,28 @@ from pymavlink import mavutil
 # Connection & Control Settings
 MAVLINK_CONN = "udp:127.0.0.1:14551"
 ROS_TOPIC = "aruco_detections"
-TARGET_MARKER_ID = 0
 JOY_DEVICE = "/dev/input/js0"
 
-# Max Manual Speeds (m/s and rad/s)
+# Manual Speeds (m/s and rad/s)
 MAX_XY_SPEED = 2.0
 MAX_Z_SPEED = 1.2
 MAX_YAW_RATE = math.radians(60.0)
 DEADZONE = 0.12
 KEY_HOLD_TIMEOUT = 0.25
 
-# Autonomous Vision Landing Gains
-KP_XY = 0.8
-MAX_AUTO_XY = 0.6
-DESCENT_RATE = 0.25
-CENTER_TOL = 0.12
+# Vision Control Gains
+KP_XY = 0.85
+MAX_AUTO_XY = 0.65
+DESCENT_RATE = 0.30
+CENTER_TOL = 0.15
+
+# Known Marker Coordinates in ArduPilot Local NED (North, East, Down) for Auto-Tour
+MARKER_WAYPOINTS_NED = [
+    (2.0, 0.0, -3.0),    # ID 0 (North)
+    (0.0, 2.5, -3.0),    # ID 1 (East)
+    (2.5, -2.0, -3.0),   # ID 2 (North-West)
+    (-2.5, 0.0, -3.0),   # ID 3 (South)
+]
 
 # Linux Joystick ioctl constants
 JSIOCGNAME = lambda len_: 0x80006A13 | (len_ << 16)
@@ -43,7 +50,7 @@ def apply_deadzone(val: float, dz: float = DEADZONE) -> float:
 
 
 class LinuxJoystick:
-    """Zero-dependency reader for /dev/input/js0 on Linux."""
+    """Zero-dependency reader for PS3 / Linux /dev/input/js0."""
 
     def __init__(self, device: str = JOY_DEVICE):
         self.device = device
@@ -81,7 +88,6 @@ class LinuxJoystick:
         self.name = "None (Keyboard WASD)"
 
     def poll(self) -> list[int]:
-        """Drain joystick events. Returns list of newly pressed button indices."""
         now = time.monotonic()
         if self.fd is None:
             if now - self.last_probe >= 1.0:
@@ -133,18 +139,22 @@ class QuadController:
         self.sub = self.node.subscriber(ROS_TOPIC)
         self.joy = LinuxJoystick(JOY_DEVICE)
 
-        # Modes: "MANUAL", "AUTO_GOTO", "AUTO_VISION_LAND"
+        # Modes: "MANUAL", "TASK_LAND_0", "TASK_ORBIT_1", "TASK_SCAN_2", "TASK_DROP_3", "AUTO_TOUR"
         self.control_mode = "MANUAL"
-        self.status_msg = "Connected. Press T or Gamepad [A] to Takeoff."
+        self.task_phase = 0
+        self.task_timer = 0.0
+        self.tour_idx = 0
+
+        self.status_msg = "Ready. Press PS3 [Start] or [T] to Takeoff."
         self.ap_mode = "UNKNOWN"
         self.armed = False
         self.alt_m = 0.0
-        self.latest_marker = None
+        self.pos_ned = (0.0, 0.0, 0.0)
+        self.visible_markers = {}  # {marker_id: [id, x, y, z]}
 
         # EKF & Takeoff state machine
         self.ekf_pos_ok = False
         self.gps_pos_ok = False
-        self.prearm_ok = False
         self.takeoff_stage = None
         self.pending_takeoff_alt = 3.0
         self.last_cmd_time = 0.0
@@ -161,25 +171,33 @@ class QuadController:
     def set_ap_mode(self, mode_name: str):
         mapping = self.master.mode_mapping()
         if mode_name not in mapping:
-            self.status_msg = f"Unknown mode: {mode_name}"
             return
-        mode_id = mapping[mode_name]
         self.master.mav.set_mode_send(
             self.master.target_system,
             mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
-            mode_id,
+            mapping[mode_name],
         )
-        self.status_msg = f"Requested AP mode: {mode_name}"
 
     def start_takeoff(self, target_alt: float = 3.0):
         self.control_mode = "MANUAL"
         self.pending_takeoff_alt = target_alt
         self.takeoff_stage = "WAIT_EKF"
         self.last_cmd_time = 0.0
-        self.status_msg = f"Takeoff ({target_alt:.1f}m) queued — checking EKF/GPS..."
+        self.status_msg = f"Takeoff ({target_alt:.1f}m) queued..."
+
+    def trigger_marker_task(self, req_id: int, task_mode: str, task_label: str):
+        """Start a marker-specific task only if that marker ID is currently detected."""
+        if req_id not in self.visible_markers:
+            self.status_msg = f"Cannot start {task_label}: Marker ID {req_id} NOT in view!"
+            return
+        self.takeoff_stage = None
+        self.set_ap_mode("GUIDED")
+        self.control_mode = task_mode
+        self.task_phase = 0
+        self.task_timer = time.monotonic()
+        self.status_msg = f"Detected ID {req_id}! Running {task_label}..."
 
     def send_body_velocity(self, vx_fwd: float, vy_right: float, vz_down: float, yaw_r: float = 0.0):
-        """Send velocity setpoint in drone body frame (Forward, Right, Down) + Yaw Rate."""
         type_mask = 0b0000011111000111
         self.master.mav.set_position_target_local_ned_send(
             0,
@@ -194,7 +212,6 @@ class QuadController:
         )
 
     def send_local_ned_pos(self, north: float, east: float, down: float):
-        """Send position setpoint in local NED frame relative to Home."""
         type_mask = 0b0000111111111000
         self.master.mav.set_position_target_local_ned_send(
             0,
@@ -209,7 +226,6 @@ class QuadController:
         )
 
     def poll_telemetry(self):
-        """Drain incoming MAVLink and ROS3 messages without blocking."""
         while True:
             msg = self.master.recv_match(blocking=False)
             if msg is None:
@@ -223,10 +239,10 @@ class QuadController:
                 self.alt_m = msg.relative_alt / 1000.0
                 if msg.lat != 0 and msg.lon != 0:
                     self.gps_pos_ok = True
+            elif mtype == "LOCAL_POSITION_NED":
+                self.pos_ned = (msg.x, msg.y, msg.z)
             elif mtype == "EKF_STATUS_REPORT":
                 self.ekf_pos_ok = bool(msg.flags & 16) and bool(msg.flags & 32)
-            elif mtype == "SYS_STATUS":
-                self.prearm_ok = bool(msg.onboard_control_sensors_health & (1 << 25))
             elif mtype == "STATUSTEXT":
                 self.status_msg = f"[AP] {msg.text}"
                 if "using GPS" in msg.text:
@@ -239,47 +255,51 @@ class QuadController:
             detections = self.sub.read()
 
         if detections is not None:
-            found = None
-            for det in detections:
-                if int(det[0]) == TARGET_MARKER_ID:
-                    found = det
-                    break
-            self.latest_marker = found
+            self.visible_markers = {int(d[0]): d for d in detections}
 
     def poll_joystick(self):
-        """Read analog sticks and buttons from /dev/input/js0."""
+        """Read PS3 controller buttons and analog sticks."""
         pressed = self.joy.poll()
         for btn in pressed:
-            if btn == 0:    # A / Cross -> Takeoff
-                self.start_takeoff(3.0)
-            elif btn == 1:  # B / Circle -> Land
-                self.takeoff_stage = None
-                self.control_mode = "MANUAL"
-                self.set_ap_mode("LAND")
-            elif btn == 2:  # X / Square -> Auto Goto Marker
-                self.control_mode = "AUTO_GOTO"
-                self.set_ap_mode("GUIDED")
-                self.send_local_ned_pos(2.0, 0.0, -3.0)
-                self.status_msg = "Gamepad [X]: AUTO Fly to Marker"
-            elif btn == 3:  # Y / Triangle -> Auto Vision Land
-                self.control_mode = "AUTO_VISION_LAND"
-                self.set_ap_mode("GUIDED")
-                self.status_msg = "Gamepad [Y]: AUTO Vision Land"
-            elif btn in (6, 7):  # Back / Start -> Emergency Hover
+            # PS3 Linux joydev button indices:
+            # 0 = Cross (X), 1 = Circle (O), 2 = Triangle, 3 = Square
+            # 4 = L1, 5 = R1, 8 = Select, 9 = Start
+            if btn == 0:    # Cross (X) -> Task for Marker ID 0
+                self.trigger_marker_task(0, "TASK_LAND_0", "Precision Land (ID 0)")
+            elif btn == 1:  # Circle (O) -> Task for Marker ID 1
+                self.trigger_marker_task(1, "TASK_ORBIT_1", "360 Orbit Inspect (ID 1)")
+            elif btn == 3:  # Square -> Task for Marker ID 2
+                self.trigger_marker_task(2, "TASK_SCAN_2", "Low-Alt Scan (ID 2)")
+            elif btn == 2:  # Triangle -> Task for Marker ID 3
+                self.trigger_marker_task(3, "TASK_DROP_3", "Payload Drop (ID 3)")
+            elif btn == 4:  # L1 -> Emergency Brake & Hover
                 self.takeoff_stage = None
                 self.control_mode = "MANUAL"
                 self.vx = self.vy = self.vz = self.yaw_rate = 0.0
                 self.set_ap_mode("GUIDED")
                 self.send_body_velocity(0.0, 0.0, 0.0, 0.0)
-                self.status_msg = "Gamepad BRAKE: Holding position"
+                self.status_msg = "PS3 [L1] BRAKE: Holding position"
+            elif btn == 5:  # R1 -> Auto Tour all 4 marker zones
+                self.takeoff_stage = None
+                self.set_ap_mode("GUIDED")
+                self.control_mode = "AUTO_TOUR"
+                self.tour_idx = 0
+                self.status_msg = "PS3 [R1]: Auto-Touring all 4 marker zones!"
+            elif btn == 8:  # Select -> Land
+                self.takeoff_stage = None
+                self.control_mode = "MANUAL"
+                self.set_ap_mode("LAND")
+                self.status_msg = "PS3 [Select]: Landing..."
+            elif btn == 9:  # Start -> Arm & Takeoff
+                self.start_takeoff(3.0)
 
         if self.joy.fd is None:
             self.joy_active = False
             return
 
-        # Standard Linux joydev axis mapping (Xbox/PS/Logitech):
+        # PS3 DualShock 3 Linux Axes:
         # Axis 0: Left X (Yaw), Axis 1: Left Y (Throttle/Alt)
-        # Axis 3: Right X (Roll), Axis 4: Right Y (Pitch) [fallback to 2 & 3 on 4-axis sticks]
+        # Axis 3: Right X (Roll), Axis 4: Right Y (Pitch)
         raw_yaw = self.joy.axes.get(0, 0.0)
         raw_alt = self.joy.axes.get(1, 0.0)
         if self.joy.num_axes >= 5:
@@ -299,7 +319,7 @@ class QuadController:
             self.takeoff_stage = None
             if self.control_mode != "MANUAL":
                 self.control_mode = "MANUAL"
-                self.status_msg = "Joystick stick override -> MANUAL"
+                self.status_msg = "PS3 Stick Override -> MANUAL"
             self.vx, self.vy, self.vz, self.yaw_rate = vx_cmd, vy_cmd, vz_cmd, yaw_cmd
         else:
             if self.joy_active:
@@ -307,31 +327,38 @@ class QuadController:
             self.joy_active = False
 
     def handle_key(self, key: int) -> bool:
-        """Process keypress. Returns False if user pressed ESC to quit."""
         if key == -1:
             return True
 
         now = time.monotonic()
-
         if key == 27:  # ESC
             return False
 
+        # Keyboard shortcuts matching PS3 buttons
         if key == ord("1"):
             self.control_mode = "MANUAL"
             self.vx = self.vy = self.vz = self.yaw_rate = 0.0
             self.set_ap_mode("GUIDED")
-            self.status_msg = "Switched to [1] MANUAL mode"
+            self.status_msg = "[1] MANUAL mode"
             return True
         elif key == ord("2"):
-            self.control_mode = "AUTO_GOTO"
-            self.set_ap_mode("GUIDED")
-            self.send_local_ned_pos(2.0, 0.0, -3.0)
-            self.status_msg = "Switched to [2] AUTO: Flying to Marker"
+            self.trigger_marker_task(0, "TASK_LAND_0", "Precision Land (ID 0)")
             return True
         elif key == ord("3"):
-            self.control_mode = "AUTO_VISION_LAND"
+            self.trigger_marker_task(1, "TASK_ORBIT_1", "360 Orbit Inspect (ID 1)")
+            return True
+        elif key == ord("4"):
+            self.trigger_marker_task(2, "TASK_SCAN_2", "Low-Alt Scan (ID 2)")
+            return True
+        elif key == ord("5"):
+            self.trigger_marker_task(3, "TASK_DROP_3", "Payload Drop (ID 3)")
+            return True
+        elif key == ord("6"):
+            self.takeoff_stage = None
             self.set_ap_mode("GUIDED")
-            self.status_msg = "Switched to [3] AUTO: Vision Land"
+            self.control_mode = "AUTO_TOUR"
+            self.tour_idx = 0
+            self.status_msg = "[6] Auto-Touring all 4 marker zones!"
             return True
 
         if key in (ord("t"), ord("T")):
@@ -342,18 +369,13 @@ class QuadController:
             self.control_mode = "MANUAL"
             self.set_ap_mode("LAND")
             return True
-        elif key in (ord("r"), ord("R")):
-            self.takeoff_stage = None
-            self.control_mode = "MANUAL"
-            self.set_ap_mode("RTL")
-            return True
         elif key == ord(" "):
             self.takeoff_stage = None
             self.control_mode = "MANUAL"
             self.vx = self.vy = self.vz = self.yaw_rate = 0.0
             self.set_ap_mode("GUIDED")
             self.send_body_velocity(0.0, 0.0, 0.0, 0.0)
-            self.status_msg = "BRAKE: Holding position in GUIDED"
+            self.status_msg = "BRAKE: Holding position"
             return True
 
         manual_override = False
@@ -386,13 +408,12 @@ class QuadController:
             self.takeoff_stage = None
             if self.control_mode != "MANUAL":
                 self.control_mode = "MANUAL"
-                self.status_msg = "Keyboard WASD override active!"
+                self.status_msg = "Keyboard WASD override -> MANUAL"
             self.last_key_time = now
 
         return True
 
     def step_takeoff_sm(self, now: float) -> bool:
-        """Advance non-blocking takeoff state machine. Returns True while busy."""
         if self.takeoff_stage is None:
             return False
 
@@ -401,7 +422,7 @@ class QuadController:
                 self.takeoff_stage = "WAIT_GUIDED"
                 self.last_cmd_time = 0.0
             else:
-                self.status_msg = "Waiting for EKF3 GPS lock before GUIDED..."
+                self.status_msg = "Waiting for EKF3 GPS lock..."
             return True
 
         if self.takeoff_stage == "WAIT_GUIDED":
@@ -426,14 +447,14 @@ class QuadController:
                     1, 0, 0, 0, 0, 0, 0,
                 )
                 self.last_cmd_time = now
-                self.status_msg = "GUIDED ready — sending ARM command..."
+                self.status_msg = "Arming motors..."
             return True
 
         if self.takeoff_stage == "CLIMBING":
             if self.alt_m >= 0.4:
                 self.takeoff_stage = None
                 self.climbing_until = now + 2.5
-                self.status_msg = f"Climbing to {self.pending_takeoff_alt:.1f}m! Sticks/WASD ready."
+                self.status_msg = f"Climbing to {self.pending_takeoff_alt:.1f}m!"
                 return False
 
             if now - self.last_cmd_time >= 1.0:
@@ -445,15 +466,23 @@ class QuadController:
                     0, 0, 0, 0, 0, 0, self.pending_takeoff_alt,
                 )
                 self.last_cmd_time = now
-                self.status_msg = f"Armed! Commanding takeoff to {self.pending_takeoff_alt:.1f}m..."
+                self.status_msg = f"Commanding takeoff to {self.pending_takeoff_alt:.1f}m..."
             return True
 
         return False
 
-    def step_control(self):
-        """Execute active control loop at 20 Hz."""
-        now = time.monotonic()
+    def _center_on_marker(self, marker_id: int) -> tuple[bool, float, float, float]:
+        """Compute body XY centering velocities for marker_id. Returns (visible, vx, vy, z)."""
+        det = self.visible_markers.get(marker_id)
+        if det is None:
+            return False, 0.0, 0.0, 0.0
+        _, cam_x, cam_y, cam_z = det
+        vx_fwd = max(-MAX_AUTO_XY, min(MAX_AUTO_XY, -KP_XY * cam_y))
+        vy_right = max(-MAX_AUTO_XY, min(MAX_AUTO_XY, KP_XY * cam_x))
+        return True, vx_fwd, vy_right, cam_z
 
+    def step_control(self):
+        now = time.monotonic()
         if self.step_takeoff_sm(now):
             return
 
@@ -468,27 +497,105 @@ class QuadController:
                 self.vx = self.vy = self.vz = self.yaw_rate = 0.0
             self.send_body_velocity(self.vx, self.vy, self.vz, self.yaw_rate)
 
-        elif self.control_mode == "AUTO_GOTO":
-            self.send_local_ned_pos(2.0, 0.0, -3.0)
+        # --- AUTO TOUR: Visit all 4 marker zones ---
+        elif self.control_mode == "AUTO_TOUR":
+            target_n, target_e, target_d = MARKER_WAYPOINTS_NED[self.tour_idx]
+            self.send_local_ned_pos(target_n, target_e, target_d)
+            dist = math.hypot(target_n - self.pos_ned[0], target_e - self.pos_ned[1])
+            self.status_msg = f"Touring WP {self.tour_idx} ({target_n}, {target_e}) | Dist: {dist:.2f}m"
+            if dist < 0.35:
+                self.tour_idx = (self.tour_idx + 1) % len(MARKER_WAYPOINTS_NED)
 
-        elif self.control_mode == "AUTO_VISION_LAND":
-            if self.latest_marker is None:
+        # --- ID 0 + PS3 Cross (X): Precision Landing ---
+        elif self.control_mode == "TASK_LAND_0":
+            vis, vx, vy, z = self._center_on_marker(0)
+            if not vis:
                 self.send_body_velocity(0.0, 0.0, 0.0, 0.0)
                 return
-
-            _, cam_x, cam_y, cam_z = self.latest_marker
-            vx_fwd = max(-MAX_AUTO_XY, min(MAX_AUTO_XY, -KP_XY * cam_y))
-            vy_right = max(-MAX_AUTO_XY, min(MAX_AUTO_XY, KP_XY * cam_x))
-            horiz_err = math.hypot(cam_x, cam_y)
-            vz_down = DESCENT_RATE if horiz_err < CENTER_TOL else 0.0
-
-            if cam_z < 0.45 and horiz_err < CENTER_TOL:
+            err = math.hypot(vx, vy) / KP_XY
+            vz = DESCENT_RATE if err < CENTER_TOL else 0.0
+            if z < 0.45 and err < CENTER_TOL:
                 self.control_mode = "MANUAL"
                 self.set_ap_mode("LAND")
-                self.status_msg = "Target aligned! Switched to LAND."
+                self.status_msg = "ID 0 Centered -> Touching down (LAND)!"
                 return
+            self.send_body_velocity(vx, vy, vz, 0.0)
 
-            self.send_body_velocity(vx_fwd, vy_right, vz_down, 0.0)
+        # --- ID 1 + PS3 Circle (O): Center then 360-deg Orbit Inspection ---
+        elif self.control_mode == "TASK_ORBIT_1":
+            if self.task_phase == 0:
+                vis, vx, vy, z = self._center_on_marker(1)
+                if not vis:
+                    self.send_body_velocity(0.0, 0.0, 0.0, 0.0)
+                    return
+                err = math.hypot(vx, vy) / KP_XY
+                if err < CENTER_TOL:
+                    self.task_phase = 1
+                    self.task_timer = now
+                    self.status_msg = "ID 1 Centered -> Starting 360 Orbit Inspection!"
+                else:
+                    self.send_body_velocity(vx, vy, 0.0, 0.0)
+            elif self.task_phase == 1:
+                # Tangential right velocity + yaw left keeps nose pointed at center of circle
+                elapsed = now - self.task_timer
+                if elapsed >= 10.0:
+                    self.control_mode = "MANUAL"
+                    self.send_body_velocity(0.0, 0.0, 0.0, 0.0)
+                    self.status_msg = "ID 1 Orbit Complete -> Hovering"
+                else:
+                    self.send_body_velocity(0.0, 0.55, 0.0, -math.radians(36.0))
+
+        # --- ID 2 + PS3 Square: Low-Alt Close-Up Scan & Return ---
+        elif self.control_mode == "TASK_SCAN_2":
+            vis, vx, vy, z = self._center_on_marker(2)
+            if self.task_phase == 0:
+                if not vis:
+                    self.send_body_velocity(0.0, 0.0, 0.0, 0.0)
+                    return
+                vz = 0.35 if z > 1.05 else 0.0
+                if z <= 1.05:
+                    self.task_phase = 1
+                    self.task_timer = now
+                    self.status_msg = "ID 2 at 1.0m -> Holding 2s for high-res scan..."
+                self.send_body_velocity(vx, vy, vz, 0.0)
+            elif self.task_phase == 1:
+                self.send_body_velocity(vx, vy, 0.0, 0.0)
+                if now - self.task_timer >= 2.0:
+                    self.task_phase = 2
+                    self.status_msg = "ID 2 Scan done -> Climbing back to 3.0m..."
+            elif self.task_phase == 2:
+                if self.alt_m >= 2.9:
+                    self.control_mode = "MANUAL"
+                    self.send_body_velocity(0.0, 0.0, 0.0, 0.0)
+                    self.status_msg = "ID 2 Scan Complete -> Hovering at 3.0m"
+                else:
+                    self.send_body_velocity(0.0, 0.0, -0.5, 0.0)
+
+        # --- ID 3 + PS3 Triangle: Touch-and-Go Drop ---
+        elif self.control_mode == "TASK_DROP_3":
+            vis, vx, vy, z = self._center_on_marker(3)
+            if self.task_phase == 0:
+                if not vis:
+                    self.send_body_velocity(0.0, 0.0, 0.0, 0.0)
+                    return
+                vz = 0.40 if z > 0.55 else 0.0
+                if z <= 0.55:
+                    self.task_phase = 1
+                    self.task_timer = now
+                    self.status_msg = "ID 3 at 0.5m -> Releasing payload..."
+                self.send_body_velocity(vx, vy, vz, 0.0)
+            elif self.task_phase == 1:
+                self.send_body_velocity(0.0, 0.0, 0.0, 0.0)
+                if now - self.task_timer >= 1.5:
+                    self.task_phase = 2
+                    self.status_msg = "Payload dropped -> Climbing back to 3.0m..."
+            elif self.task_phase == 2:
+                if self.alt_m >= 2.9:
+                    self.control_mode = "MANUAL"
+                    self.send_body_velocity(0.0, 0.0, 0.0, 0.0)
+                    self.status_msg = "ID 3 Drop Complete -> Hovering at 3.0m"
+                else:
+                    self.send_body_velocity(0.0, 0.0, -0.6, 0.0)
 
 
 def safe_addstr(stdscr, row: int, col: int, text: str):
@@ -524,24 +631,24 @@ def ui_loop(stdscr):
                 last_tick = now
 
                 stdscr.erase()
-                safe_addstr(stdscr, 0, 0, "=== URC Quadcopter GCS (Linux Joydev + WASD + ROS3) ===")
+                safe_addstr(stdscr, 0, 0, "=== URC Quadcopter GCS (PS3 Controller + Multi-ArUco Tasks) ===")
                 safe_addstr(
                     stdscr, 1, 0,
                     f"AP: {ctrl.ap_mode:<8} | Armed: {ctrl.armed} | Alt: {ctrl.alt_m:.2f}m | Mode: {ctrl.control_mode}",
                 )
-                safe_addstr(
-                    stdscr, 2, 0,
-                    f"Joy: {ctrl.joy.name[:38]} | Cmd: vx={ctrl.vx:+.1f} vy={ctrl.vy:+.1f} vz={ctrl.vz:+.1f}",
-                )
+                safe_addstr(stdscr, 2, 0, f"PS3/Joy: {ctrl.joy.name[:45]}")
 
-                if ctrl.latest_marker:
-                    mid, mx, my, mz = ctrl.latest_marker
-                    safe_addstr(stdscr, 3, 0, f"ArUco ID {mid}: x={mx:+.2f}m y={my:+.2f}m z={mz:.2f}m")
+                if ctrl.visible_markers:
+                    summary = " | ".join(
+                        f"ID {mid}:({d[1]:+.1f},{d[2]:+.1f},{d[3]:.1f}m)"
+                        for mid, d in sorted(ctrl.visible_markers.items())
+                    )
+                    safe_addstr(stdscr, 3, 0, f"Detected: {summary}")
                 else:
-                    safe_addstr(stdscr, 3, 0, "ArUco: None")
+                    safe_addstr(stdscr, 3, 0, "Detected: None")
 
-                safe_addstr(stdscr, 5, 0, "Modes: [1] MANUAL  [2/X] AUTO Goto Marker  [3/Y] AUTO Vision Land")
-                safe_addstr(stdscr, 6, 0, "Act  : [T/A] Takeoff  [L/B] Land  [R] RTL  [SPACE/Start] Brake  [ESC] Quit")
+                safe_addstr(stdscr, 5, 0, "PS3 Tasks: [X/2] ID0 Land | [O/3] ID1 Orbit | [Sq/4] ID2 Scan | [Tri/5] ID3 Drop")
+                safe_addstr(stdscr, 6, 0, "Flight   : [Start/T] Takeoff | [Sel/L] Land | [R1/6] Auto Tour | [L1/Space] Brake")
                 safe_addstr(stdscr, 8, 0, f"Status: {ctrl.status_msg}")
                 stdscr.refresh()
 

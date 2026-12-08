@@ -3,18 +3,41 @@
     <option timestep="0.001" gravity="0 0 -9.81"/>
 
     <asset>
-        <texture name="aruco_tex" type="2d" file="aruco_id0.png"/>
-        <material name="aruco_mat" texture="aruco_tex" texrepeat="1 1" reflectance="0.1"/>
+        <texture name="aruco_tex0" type="2d" file="aruco_id0.png"/>
+        <material name="aruco_mat0" texture="aruco_tex0" texrepeat="1 1" reflectance="0.1"/>
+
+        <texture name="aruco_tex1" type="2d" file="aruco_id1.png"/>
+        <material name="aruco_mat1" texture="aruco_tex1" texrepeat="1 1" reflectance="0.1"/>
+
+        <texture name="aruco_tex2" type="2d" file="aruco_id2.png"/>
+        <material name="aruco_mat2" texture="aruco_tex2" texrepeat="1 1" reflectance="0.1"/>
+
+        <texture name="aruco_tex3" type="2d" file="aruco_id3.png"/>
+        <material name="aruco_mat3" texture="aruco_tex3" texrepeat="1 1" reflectance="0.1"/>
     </asset>
 
     <worldbody>
-        <light pos="0 0 5" dir="0 0 -1"/>
-        <!-- Ground plane -->
-        <geom name="floor" type="plane" size="10 10 0.1" rgba="0.8 0.8 0.8 1"/>
+        <light pos="0 0 6" dir="0 0 -1"/>
+        <geom name="floor" type="plane" size="12 12 0.1" rgba="0.8 0.8 0.8 1"/>
 
-        <!-- 0.2m x 0.2m ArUco Marker placed 2.0m North (+Y in MuJoCo ENU) -->
-        <body name="aruco_target" pos="0 2.0 0.005">
-            <geom type="box" size="0.1 0.1 0.005" material="aruco_mat"/>
+        <!-- ID 0: North (+2.0m Y in MuJoCo ENU) -> Precision Landing Zone -->
+        <body name="aruco_target_0" pos="0.0 2.0 0.005">
+            <geom type="box" size="0.12 0.12 0.005" material="aruco_mat0"/>
+        </body>
+
+        <!-- ID 1: East (+2.5m X in MuJoCo ENU) -> 360 Orbit Inspection Target -->
+        <body name="aruco_target_1" pos="2.5 0.0 0.005">
+            <geom type="box" size="0.12 0.12 0.005" material="aruco_mat1"/>
+        </body>
+
+        <!-- ID 2: North-West (-2.0m X, +2.5m Y) -> Low-Alt Scan & Hop -->
+        <body name="aruco_target_2" pos="-2.0 2.5 0.005">
+            <geom type="box" size="0.12 0.12 0.005" material="aruco_mat2"/>
+        </body>
+
+        <!-- ID 3: South (-2.5m Y) -> Touch-and-Go Payload Drop -->
+        <body name="aruco_target_3" pos="0.0 -2.5 0.005">
+            <geom type="box" size="0.12 0.12 0.005" material="aruco_mat3"/>
         </body>
         
         <!-- Body frame: FLU (+X Forward, +Y Left, +Z Up) -->
@@ -22,8 +45,9 @@
             <freejoint name="root"/>
             <geom type="box" size="0.15 0.15 0.04" rgba="0.1 0.5 0.8 1" mass="1.0"/>
             
-            <!-- Downward-facing camera mounted slightly forward (+X) -->
-            <camera name="down_cam" pos="0.1 0 -0.05" euler="0 0 0" fovy="60"/>
+            <!-- Wider 75-deg FOV downward camera -->
+            <camera name="down_cam" pos="0.1 0 -0.05" euler="0 0 -90" fovy="75"/>
+
 
             <!-- Standard X-Configuration Arms -->
             <geom type="cylinder" fromto="0 0 0   0.25  0.25 0" size="0.015" rgba="0.1 0.1 0.1 1"/>
@@ -31,22 +55,15 @@
             <geom type="cylinder" fromto="0 0 0   0.25 -0.25 0" size="0.015" rgba="0.1 0.1 0.1 1"/>
             <geom type="cylinder" fromto="0 0 0  -0.25 -0.25 0" size="0.015" rgba="0.1 0.1 0.1 1"/>
 
-            <!-- Motor thrust anchor sites aligned to ArduCopter Quad-X in FLU -->
-            <!-- Motor 1: Front-Right (+X, -Y), CCW -->
             <site name="motor1_site" pos=" 0.25 -0.25 0.01" size="0.01"/>
-            <!-- Motor 2: Rear-Left (-X, +Y), CCW -->
             <site name="motor2_site" pos="-0.25  0.25 0.01" size="0.01"/>
-            <!-- Motor 3: Front-Left (+X, +Y), CW -->
             <site name="motor3_site" pos=" 0.25  0.25 0.01" size="0.01"/>
-            <!-- Motor 4: Rear-Right (-X, -Y), CW -->
             <site name="motor4_site" pos="-0.25 -0.25 0.01" size="0.01"/>
 
-            <!-- IMU sensor site at center of mass -->
             <site name="imu_site" pos="0 0 0" size="0.01" rgba="1 0 0 1"/>
         </body>
     </worldbody>
 
-    <!-- Actuators with upward thrust (+Z) and yaw reaction torque (+/-Z) -->
     <actuator>
         <motor name="motor1" site="motor1_site" gear="0 0 12.0 0 0 -0.15"/>
         <motor name="motor2" site="motor2_site" gear="0 0 12.0 0 0 -0.15"/>
@@ -54,7 +71,6 @@
         <motor name="motor4" site="motor4_site" gear="0 0 12.0 0 0  0.15"/>
     </actuator>
 
-    <!-- Sensors mapped to imu_site -->
     <sensor>
         <gyro name="gyro" site="imu_site"/>
         <accelerometer name="accelerometer" site="imu_site"/>

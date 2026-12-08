@@ -19,8 +19,8 @@ LISTEN_PORT = 9002
 TOPIC = "aruco_detections"
 CAMERA_NAME = "down_cam"
 WIDTH, HEIGHT = 640, 480
-FOVY_DEG = 60.0
-MARKER_SIZE = 0.2 * (200.0 / 280.0)
+FOVY_DEG = 75.0
+MARKER_SIZE = 0.24 * (200.0 / 280.0)
 CAM_HZ = 15.0               # 15 Hz keeps lockstep latency low for ArduPilot SITL
 SHOW_OPENCV_WINDOW = True  # Press '[' or ']' in the MuJoCo window to switch to down_cam, esc to exit
 
