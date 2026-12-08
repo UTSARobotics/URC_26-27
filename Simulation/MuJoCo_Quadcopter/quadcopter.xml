@@ -2,16 +2,29 @@
     <compiler coordinate="local" inertiafromgeom="true"/>
     <option timestep="0.001" gravity="0 0 -9.81"/>
 
+    <asset>
+        <texture name="aruco_tex" type="2d" file="aruco_id0.png"/>
+        <material name="aruco_mat" texture="aruco_tex" texrepeat="1 1" reflectance="0.1"/>
+    </asset>
+
     <worldbody>
         <light pos="0 0 5" dir="0 0 -1"/>
         <!-- Ground plane -->
         <geom name="floor" type="plane" size="10 10 0.1" rgba="0.8 0.8 0.8 1"/>
+
+        <!-- 0.2m x 0.2m ArUco Marker placed 2.0m North (+Y in MuJoCo ENU) -->
+        <body name="aruco_target" pos="0 2.0 0.005">
+            <geom type="box" size="0.1 0.1 0.005" material="aruco_mat"/>
+        </body>
         
         <!-- Body frame: FLU (+X Forward, +Y Left, +Z Up) -->
         <body name="quadcopter" pos="0 0 0.06">
             <freejoint name="root"/>
             <geom type="box" size="0.15 0.15 0.04" rgba="0.1 0.5 0.8 1" mass="1.0"/>
             
+            <!-- Downward-facing camera mounted slightly forward (+X) -->
+            <camera name="down_cam" pos="0.1 0 -0.05" euler="0 0 0" fovy="60"/>
+
             <!-- Standard X-Configuration Arms -->
             <geom type="cylinder" fromto="0 0 0   0.25  0.25 0" size="0.015" rgba="0.1 0.1 0.1 1"/>
             <geom type="cylinder" fromto="0 0 0  -0.25  0.25 0" size="0.015" rgba="0.1 0.1 0.1 1"/>
@@ -35,10 +48,10 @@
 
     <!-- Actuators with upward thrust (+Z) and yaw reaction torque (+/-Z) -->
     <actuator>
-        <motor name="motor1" site="motor1_site" gear="0 0 6.5 0 0 -0.15"/>
-        <motor name="motor2" site="motor2_site" gear="0 0 6.5 0 0 -0.15"/>
-        <motor name="motor3" site="motor3_site" gear="0 0 6.5 0 0  0.15"/>
-        <motor name="motor4" site="motor4_site" gear="0 0 6.5 0 0  0.15"/>
+        <motor name="motor1" site="motor1_site" gear="0 0 12.0 0 0 -0.15"/>
+        <motor name="motor2" site="motor2_site" gear="0 0 12.0 0 0 -0.15"/>
+        <motor name="motor3" site="motor3_site" gear="0 0 12.0 0 0  0.15"/>
+        <motor name="motor4" site="motor4_site" gear="0 0 12.0 0 0  0.15"/>
     </actuator>
 
     <!-- Sensors mapped to imu_site -->
