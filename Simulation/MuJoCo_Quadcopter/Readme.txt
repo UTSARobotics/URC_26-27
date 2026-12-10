@@ -39,3 +39,8 @@ Return to takeoff point and land:
 ```
 mode RTL
 ```
+
+
+```bash
+   sim_vehicle.py -v Rover -f JSON --model JSON -w --add-param-file=rover.parm --out=udp:127.0.0.1:14551
+```
