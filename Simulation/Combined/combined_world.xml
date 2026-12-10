@@ -1,0 +1,118 @@
+<mujoco model="combined_quad_rover">
+    <compiler coordinate="local" inertiafromgeom="true"/>
+    <option timestep="0.0015" gravity="0 0 -9.81"/>
+
+
+    <asset>
+        <texture name="aruco_tex0" type="2d" file="aruco_id0.png"/>
+        <material name="aruco_mat0" texture="aruco_tex0" texrepeat="1 1" reflectance="0.1"/>
+
+        <texture name="aruco_tex1" type="2d" file="aruco_id1.png"/>
+        <material name="aruco_mat1" texture="aruco_tex1" texrepeat="1 1" reflectance="0.1"/>
+
+        <texture name="aruco_tex2" type="2d" file="aruco_id2.png"/>
+        <material name="aruco_mat2" texture="aruco_tex2" texrepeat="1 1" reflectance="0.1"/>
+
+        <texture name="aruco_tex3" type="2d" file="aruco_id3.png"/>
+        <material name="aruco_mat3" texture="aruco_tex3" texrepeat="1 1" reflectance="0.1"/>
+    </asset>
+
+    <worldbody>
+        <light pos="0 0 8" dir="0 0 -1"/>
+        <geom name="floor" type="plane" size="15 15 0.1" rgba="0.78 0.76 0.72 1" friction="1.0 0.005 0.0001"/>
+
+        <!-- Ground ArUco Markers -->
+        <!-- ID 0: North (+3.0m Y in MuJoCo ENU) -->
+        <body name="aruco_target_0" pos="0.0 3.0 0.005">
+            <geom type="box" size="0.14 0.14 0.005" material="aruco_mat0" contype="0" conaffinity="0"/>
+        </body>
+
+        <!-- ID 1: East (+3.5m X in MuJoCo ENU) -->
+        <body name="aruco_target_1" pos="3.5 0.0 0.005">
+            <geom type="box" size="0.14 0.14 0.005" material="aruco_mat1" contype="0" conaffinity="0"/>
+        </body>
+
+        <!-- ID 2: North-West (-2.5m X, +3.0m Y) -->
+        <body name="aruco_target_2" pos="-2.5 3.0 0.005">
+            <geom type="box" size="0.14 0.14 0.005" material="aruco_mat2" contype="0" conaffinity="0"/>
+        </body>
+
+        <!-- ID 3: South (-3.0m Y) -->
+        <body name="aruco_target_3" pos="0.0 -3.0 0.005">
+            <geom type="box" size="0.14 0.14 0.005" material="aruco_mat3" contype="0" conaffinity="0"/>
+        </body>
+
+        <!-- ================= QUADCOPTER (Spawned at X = -1.0m) ================= -->
+        <body name="quadcopter" pos="-1.0 0.0 0.06">
+            <freejoint name="quad_root"/>
+            <geom type="box" size="0.15 0.15 0.04" rgba="0.1 0.5 0.8 1" mass="1.0"/>
+            <camera name="down_cam" pos="0.1 0 -0.05" euler="0 0 -90" fovy="75"/>
+
+            <geom type="cylinder" fromto="0 0 0   0.25  0.25 0" size="0.015" rgba="0.1 0.1 0.1 1"/>
+            <geom type="cylinder" fromto="0 0 0  -0.25  0.25 0" size="0.015" rgba="0.1 0.1 0.1 1"/>
+            <geom type="cylinder" fromto="0 0 0   0.25 -0.25 0" size="0.015" rgba="0.1 0.1 0.1 1"/>
+            <geom type="cylinder" fromto="0 0 0  -0.25 -0.25 0" size="0.015" rgba="0.1 0.1 0.1 1"/>
+
+            <site name="motor1_site" pos=" 0.25 -0.25 0.01" size="0.01"/>
+            <site name="motor2_site" pos="-0.25  0.25 0.01" size="0.01"/>
+            <site name="motor3_site" pos=" 0.25  0.25 0.01" size="0.01"/>
+            <site name="motor4_site" pos="-0.25 -0.25 0.01" size="0.01"/>
+
+            <site name="quad_imu_site" pos="0 0 0" size="0.01" rgba="1 0 0 1"/>
+        </body>
+
+        <!-- ================= ROVER (Spawned at X = +1.0m) ================= -->
+        <body name="rover" pos="1.0 0.0 0.14">
+            <freejoint name="rover_root"/>
+            <geom name="chassis" type="box" size="0.24 0.16 0.06" rgba="0.85 0.35 0.1 1" mass="4.0"/>
+
+            <!-- Roof-mounted ArUco pad so the Quadcopter can visually track/land on the Rover -->
+            <geom name="rover_roof_marker" type="box" pos="-0.04 0 0.062" size="0.11 0.11 0.002" material="aruco_mat0" contype="0" conaffinity="0"/>
+
+            <!-- Forward Camera mast -->
+            <geom name="mast" type="cylinder" fromto="0.18 0 0.06  0.18 0 0.24" size="0.015" rgba="0.15 0.15 0.15 1" mass="0.1"/>
+            <camera name="front_cam" pos="0.20 0 0.24" euler="0 -62 -90" fovy="78"/>
+
+            <site name="rover_imu_site" pos="0 0 0.02" size="0.015" rgba="1 0 0 1"/>
+
+            <body name="wheel_fl" pos="0.16 0.20 -0.04">
+                <joint name="joint_fl" type="hinge" axis="0 1 0" damping="0.15"/>
+                <geom type="cylinder" size="0.10 0.035" euler="90 0 0" rgba="0.12 0.12 0.12 1" mass="0.4" friction="1.2 0.01 0.001"/>
+            </body>
+            <body name="wheel_fr" pos="0.16 -0.20 -0.04">
+                <joint name="joint_fr" type="hinge" axis="0 1 0" damping="0.15"/>
+                <geom type="cylinder" size="0.10 0.035" euler="90 0 0" rgba="0.12 0.12 0.12 1" mass="0.4" friction="1.2 0.01 0.001"/>
+            </body>
+            <body name="wheel_rl" pos="-0.16 0.20 -0.04">
+                <joint name="joint_rl" type="hinge" axis="0 1 0" damping="0.15"/>
+                <geom type="cylinder" size="0.10 0.035" euler="90 0 0" rgba="0.12 0.12 0.12 1" mass="0.4" friction="1.2 0.01 0.001"/>
+            </body>
+            <body name="wheel_rr" pos="-0.16 -0.20 -0.04">
+                <joint name="joint_rr" type="hinge" axis="0 1 0" damping="0.15"/>
+                <geom type="cylinder" size="0.10 0.035" euler="90 0 0" rgba="0.12 0.12 0.12 1" mass="0.4" friction="1.2 0.01 0.001"/>
+            </body>
+        </body>
+    </worldbody>
+
+    <actuator>
+        <!-- Indices 0..3: Quadcopter Motors -->
+        <motor name="motor1" site="motor1_site" gear="0 0 12.0 0 0 -0.15"/>
+        <motor name="motor2" site="motor2_site" gear="0 0 12.0 0 0 -0.15"/>
+        <motor name="motor3" site="motor3_site" gear="0 0 12.0 0 0  0.15"/>
+        <motor name="motor4" site="motor4_site" gear="0 0 12.0 0 0  0.15"/>
+
+        <!-- Indices 4..7: Rover Drive Motors -->
+        <motor name="motor_fl" joint="joint_fl" gear="3.5" ctrllimited="true" ctrlrange="-1 1"/>
+        <motor name="motor_fr" joint="joint_fr" gear="3.5" ctrllimited="true" ctrlrange="-1 1"/>
+        <motor name="motor_rl" joint="joint_rl" gear="3.5" ctrllimited="true" ctrlrange="-1 1"/>
+        <motor name="motor_rr" joint="joint_rr" gear="3.5" ctrllimited="true" ctrlrange="-1 1"/>
+    </actuator>
+
+    <sensor>
+        <gyro name="quad_gyro" site="quad_imu_site"/>
+        <accelerometer name="quad_accel" site="quad_imu_site"/>
+
+        <gyro name="rover_gyro" site="rover_imu_site"/>
+        <accelerometer name="rover_accel" site="rover_imu_site"/>
+    </sensor>
+</mujoco>
