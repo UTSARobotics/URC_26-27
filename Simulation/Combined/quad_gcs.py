@@ -10,12 +10,17 @@ from pymavlink import mavutil
 
 # Connection & Control Settings
 MAVLINK_CONN = "tcp:127.0.0.1:5760"
-ROS_TOPIC = "quad_aruco_detections"
 JOY_DEVICE = "/dev/input/js0"
 
+# Vehicle IDs and Active Lock File
 VEHICLE_ID = "quad"
 OTHER_VEHICLE_ID = "rover"
 ACTIVE_LOCK_FILE = "/tmp/urc_active_vehicle"
+
+# Topics
+ROS_TOPIC = "quad_aruco_detections"
+CMD_TOPIC = "urc_vehicle_cmd"
+
 
 # Manual Speeds (m/s and rad/s)
 MAX_XY_SPEED = 2.0
@@ -166,8 +171,24 @@ class QuadController:
             0, 0, 0, 0, 0,
         )
 
+        for msg_id, interval_us in (
+            (mavutil.mavlink.MAVLINK_MSG_ID_EKF_STATUS_REPORT, 500000),
+            (mavutil.mavlink.MAVLINK_MSG_ID_GLOBAL_POSITION_INT, 200000),
+            (mavutil.mavlink.MAVLINK_MSG_ID_LOCAL_POSITION_NED, 100000),
+        ):
+            self.master.mav.command_long_send(
+                self.master.target_system,
+                self.master.target_component,
+                mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL,
+                0,
+                msg_id,
+                interval_us,
+                0, 0, 0, 0, 0,
+            )
+
         self.node = rose.Node("drone_controller")
         self.sub = self.node.subscriber(ROS_TOPIC)
+        self.cmd_pub = self.node.publisher(CMD_TOPIC, message_size=512, rate=10)
         self.joy = LinuxJoystick(JOY_DEVICE)
 
         # Modes: "MANUAL", "TASK_LAND_0", "TASK_ORBIT_1", "TASK_SCAN_2", "TASK_DROP_3", "AUTO_TOUR"
@@ -256,6 +277,19 @@ class QuadController:
             0, 0,
         )
 
+    def summon_rover(self):
+        """Send the quadcopter's current (North, East) ground position to the rover."""
+        north, east = float(self.pos_ned[0]), float(self.pos_ned[1])
+        payload = {
+            "target": "rover",
+            "cmd": "GOTO_QUAD",
+            "north": north,
+            "east": east,
+            "ts": time.time(),
+        }
+        self.cmd_pub.publish(payload)
+        self.status_msg = f"Sent GOTO_QUAD ({north:.2f}N, {east:.2f}E) to Rover!"
+
     def poll_telemetry(self):
         while True:
             msg = self.master.recv_match(blocking=False)
@@ -323,6 +357,9 @@ class QuadController:
                 self.control_mode = "AUTO_TOUR"
                 self.tour_idx = 0
                 self.status_msg = "PS3 [R1]: Auto-Touring all 4 marker zones!"
+            elif btn == 6:  # L2 -> Summon Rover to current quad position
+                self.summon_rover()
+                self.status_msg = "PS3 [L2]: Summoning Rover to current position..."
             elif btn == 8:  # Select -> Land
                 self.takeoff_stage = None
                 self.control_mode = "MANUAL"
@@ -427,6 +464,9 @@ class QuadController:
             self.set_ap_mode("GUIDED")
             self.send_body_velocity(0.0, 0.0, 0.0, 0.0)
             self.status_msg = "BRAKE: Holding position"
+            return True
+        elif key in (ord("c"), ord("C")):
+            self.summon_rover()
             return True
 
         manual_override = False
@@ -683,7 +723,7 @@ def ui_loop(stdscr):
 
                 stdscr.erase()
                 state_tag = "[ACTIVE]" if get_active_vehicle() == VEHICLE_ID else "[STANDBY]"
-                safe_addstr(stdscr, 0, 0, f"=== URC Rover GCS {state_tag} (R2/Tab to Switch) ===")
+                safe_addstr(stdscr, 0, 0, f"=== URC Quadcopter GCS {state_tag} (R2/Tab to Switch) ===")
                 safe_addstr(
                     stdscr, 1, 0,
                     f"AP: {ctrl.ap_mode:<8} | Armed: {ctrl.armed} | Alt: {ctrl.alt_m:.2f}m | Mode: {ctrl.control_mode}",
@@ -700,7 +740,8 @@ def ui_loop(stdscr):
                     safe_addstr(stdscr, 3, 0, "Detected: None")
 
                 safe_addstr(stdscr, 5, 0, "PS3 Tasks: [X/2] ID0 Land | [O/3] ID1 Orbit | [Sq/4] ID2 Scan | [Tri/5] ID3 Drop")
-                safe_addstr(stdscr, 6, 0, "Flight   : [Start/T] Takeoff | [Sel/L] Land | [R1/6] Auto Tour | [L1/Space] Brake")
+                safe_addstr(stdscr, 6, 0, "Flight   : [Start/T] Takeoff | [Sel/L] Land | [R1/6] Tour | [L2/C] Summon Rover")
+                safe_addstr(stdscr, 7, 0, "Controls : [L1/Space] Brake | [R2/Tab] Switch Vehicle")
                 safe_addstr(stdscr, 8, 0, f"Status: {ctrl.status_msg}")
                 stdscr.refresh()
 

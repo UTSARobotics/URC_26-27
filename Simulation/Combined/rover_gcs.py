@@ -10,12 +10,16 @@ from pymavlink import mavutil
 
 # Connection & Control Settings
 MAVLINK_CONN = "tcp:127.0.0.1:5770"
-ROS_TOPIC = "rover_aruco_detections"
 JOY_DEVICE = "/dev/input/js0"
 
 VEHICLE_ID = "rover"
 OTHER_VEHICLE_ID = "quad"
 ACTIVE_LOCK_FILE = "/tmp/urc_active_vehicle"
+
+# Topics
+ROS_TOPIC = "rover_aruco_detections"
+CMD_TOPIC = "urc_vehicle_cmd"
+RENDEZVOUS_TOL_M = 0.60
 
 # Rover Speeds (m/s and rad/s)
 MAX_FWD_SPEED = 1.6
@@ -164,12 +168,32 @@ class RoverController:
             0, 0, 0, 0, 0,
         )
 
+        for msg_id, interval_us in (
+            (mavutil.mavlink.MAVLINK_MSG_ID_EKF_STATUS_REPORT, 500000),
+            (mavutil.mavlink.MAVLINK_MSG_ID_GLOBAL_POSITION_INT, 200000),
+            (mavutil.mavlink.MAVLINK_MSG_ID_LOCAL_POSITION_NED, 100000),
+        ):
+            self.master.mav.command_long_send(
+                self.master.target_system,
+                self.master.target_component,
+                mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL,
+                0,
+                msg_id,
+                interval_us,
+                0, 0, 0, 0, 0,
+            )
+
         self.node = rose.Node("rover_controller")
         self.sub = self.node.subscriber(ROS_TOPIC)
+        self.cmd_sub = None  # Attached lazily once quad_gcs creates the topic
         self.joy = LinuxJoystick(JOY_DEVICE)
 
-        # Modes: "MANUAL", "TASK_DOCK_0", "TASK_ORBIT_1", "TASK_SCAN_2", "TASK_DROP_3", "AUTO_TOUR"
+
+        # Modes: "MANUAL", "TASK_DOCK_0", "TASK_ORBIT_1", "TASK_SCAN_2", "TASK_DROP_3", "AUTO_TOUR", "GOTO_QUAD"
         self.control_mode = "MANUAL"
+        self.quad_target_ned = (0.0, 0.0)
+        self.last_cmd_ts = 0.0
+
         self.task_phase = 0
         self.task_timer = 0.0
         self.tour_idx = 0
@@ -284,6 +308,33 @@ class RoverController:
 
         if detections is not None:
             self.visible_markers = {int(d[0]): d for d in detections}
+
+        if self.cmd_sub is None:
+            try:
+                self.cmd_sub = self.node.subscriber(CMD_TOPIC)
+            except Exception:
+                self.cmd_sub = None
+
+        cmd_msg = None
+        if self.cmd_sub is not None:
+            if hasattr(self.cmd_sub, "recv"):
+                cmd_msg = self.cmd_sub.recv(timeout=0.0)
+            elif hasattr(self.cmd_sub, "read"):
+                cmd_msg = self.cmd_sub.read()
+
+
+        if isinstance(cmd_msg, dict) and cmd_msg.get("target") == "rover":
+            ts = float(cmd_msg.get("ts", 0.0))
+            if ts > self.last_cmd_ts and cmd_msg.get("cmd") == "GOTO_QUAD":
+                self.last_cmd_ts = ts
+                self.quad_target_ned = (float(cmd_msg["north"]), float(cmd_msg["east"]))
+                self.arm_stage = None
+                self.set_ap_mode("GUIDED")
+                self.control_mode = "GOTO_QUAD"
+                self.status_msg = (
+                    f"[CMD] Driving to Drone at ({self.quad_target_ned[0]:.2f}N, {self.quad_target_ned[1]:.2f}E)..."
+                )
+
 
     def poll_joystick(self):
         """Read PS3 controller buttons and analog sticks."""
@@ -604,6 +655,18 @@ class RoverController:
                     self.status_msg = "ID 3 Drop Complete -> Ready"
                 else:
                     self.send_body_drive(-0.50, 0.0)
+        elif self.control_mode == "GOTO_QUAD":
+            target_n, target_e = self.quad_target_ned
+            dist = math.hypot(target_n - self.pos_ned[0], target_e - self.pos_ned[1])
+            if dist <= RENDEZVOUS_TOL_M:
+                self.control_mode = "MANUAL"
+                self.send_body_drive(0.0, 0.0)
+                self.set_ap_mode("HOLD")
+                self.status_msg = f"Arrived at Drone ({dist:.2f}m away) -> HOLD"
+            else:
+                self.send_local_ned_pos(target_n, target_e)
+                self.status_msg = f"En route to Drone ({target_n:.1f}N, {target_e:.1f}E) | Dist: {dist:.2f}m"
+
 
 
 def safe_addstr(stdscr, row: int, col: int, text: str):
