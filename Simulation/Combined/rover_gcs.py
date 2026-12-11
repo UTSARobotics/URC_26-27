@@ -15,10 +15,14 @@ JOY_DEVICE = "/dev/input/js0"
 VEHICLE_ID = "rover"
 OTHER_VEHICLE_ID = "quad"
 ACTIVE_LOCK_FILE = "/tmp/urc_active_vehicle"
+BTN_R2 = 7
 
 # Topics
 ROS_TOPIC = "rover_aruco_detections"
+WRIST_TOPIC = "rover_wrist_detections"
 CMD_TOPIC = "urc_vehicle_cmd"
+ARM_CMD_TOPIC = "rover_arm_cmd"
+TASK_SCORE_TOPIC = "urc_task_status"
 RENDEZVOUS_TOL_M = 0.60
 
 # Rover Speeds (m/s and rad/s)
@@ -34,7 +38,6 @@ MAX_AUTO_SPEED = 0.85
 MAX_AUTO_YAW = math.radians(55.0)
 
 # Known Marker Coordinates in ArduRover Local NED (North, East) for Auto-Tour
-# Note: rover.xml places markers at (0,3), (3.5,0), (-2.5,3), (0,-3) in ENU
 MARKER_WAYPOINTS_NED = [
     (3.0, 0.0),     # ID 0 (North)
     (0.0, 3.5),     # ID 1 (East)
@@ -42,13 +45,25 @@ MARKER_WAYPOINTS_NED = [
     (-3.0, 0.0),    # ID 3 (South)
 ]
 
+# Competition Task Waypoints in ArduRover Local NED (North, East)
+USB_STATION_NED = (2.15, 2.15)
+SOIL_ZONE_NED = (-2.10, -2.10)
+
+# Preset Arm Poses: [yaw, shoulder, elbow, wrist_pitch, grip_width_m]
+ARM_PRESETS = {
+    "STOW":      [0.0, -0.85,  1.45, -0.60, 0.030],
+    "PRE_GRASP": [0.0,  0.35,  0.55, -0.90, 0.035],
+    "USB_ALIGN": [0.0,  0.20,  0.30, -0.50, 0.005],
+    "SOIL_DIG":  [0.0,  0.75,  0.45, -1.20, 0.035],
+    "BIN_DROP":  [2.35, -0.35, 1.15, -0.80, 0.035],
+}
+
 # Linux Joystick ioctl constants
 JSIOCGNAME = lambda len_: 0x80006A13 | (len_ << 16)
 JSIOCGAXES = 0x80016A11
 JS_EVENT_BUTTON = 0x01
 JS_EVENT_AXIS = 0x02
 JS_EVENT_INIT = 0x80
-
 
 def apply_deadzone(val: float, dz: float = DEADZONE) -> float:
     if abs(val) < dz:
@@ -158,20 +173,11 @@ class RoverController:
         if self.master.target_component == 0:
             self.master.target_component = 1
 
-        self.master.mav.command_long_send(
-            self.master.target_system,
-            self.master.target_component,
-            mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL,
-            0,
-            mavutil.mavlink.MAVLINK_MSG_ID_EKF_STATUS_REPORT,
-            500000,
-            0, 0, 0, 0, 0,
-        )
-
         for msg_id, interval_us in (
             (mavutil.mavlink.MAVLINK_MSG_ID_EKF_STATUS_REPORT, 500000),
             (mavutil.mavlink.MAVLINK_MSG_ID_GLOBAL_POSITION_INT, 200000),
             (mavutil.mavlink.MAVLINK_MSG_ID_LOCAL_POSITION_NED, 100000),
+            (mavutil.mavlink.MAVLINK_MSG_ID_ATTITUDE, 100000),
         ):
             self.master.mav.command_long_send(
                 self.master.target_system,
@@ -185,14 +191,17 @@ class RoverController:
 
         self.node = rose.Node("rover_controller")
         self.sub = self.node.subscriber(ROS_TOPIC)
-        self.cmd_sub = None  # Attached lazily once quad_gcs creates the topic
+        self.wrist_sub = None
+        self.cmd_sub = None
+        self.score_sub = None
+        self.arm_pub = self.node.publisher(ARM_CMD_TOPIC, message_size=512, rate=20)
         self.joy = LinuxJoystick(JOY_DEVICE)
-
 
         # Modes: "MANUAL", "TASK_DOCK_0", "TASK_ORBIT_1", "TASK_SCAN_2", "TASK_DROP_3", "AUTO_TOUR", "GOTO_QUAD"
         self.control_mode = "MANUAL"
         self.quad_target_ned = (0.0, 0.0)
         self.last_cmd_ts = 0.0
+        self.pivot_dir = 0
 
         self.task_phase = 0
         self.task_timer = 0.0
@@ -203,7 +212,15 @@ class RoverController:
         self.armed = False
         self.speed_mps = 0.0
         self.pos_ned = (0.0, 0.0, 0.0)
-        self.visible_markers = {}  # {marker_id: [id, x, y, z]}
+        self.yaw = 0.0
+        self.visible_markers = {}
+        self.wrist_markers = {}
+        self.task_status = {}
+
+        # Arm state: [yaw, shoulder, elbow, wrist_pitch, grip_open_m]
+        self.arm_pose = list(ARM_PRESETS["STOW"])
+        self.arm_preset_name = "STOW"
+        self.send_arm_pose("STOW")
 
         # EKF & Arming state machine
         self.ekf_pos_ok = False
@@ -216,6 +233,24 @@ class RoverController:
         self.yaw_rate = 0.0
         self.last_key_time = 0.0
         self.joy_active = False
+
+    def send_arm_pose(self, preset_name=None):
+        if preset_name and preset_name in ARM_PRESETS:
+            self.arm_pose = list(ARM_PRESETS[preset_name])
+            self.arm_preset_name = preset_name
+        else:
+            self.arm_preset_name = "CUSTOM"
+
+        self.arm_pose[0] = max(-2.6, min(2.6, self.arm_pose[0]))
+        self.arm_pose[1] = max(-1.4, min(1.4, self.arm_pose[1]))
+        self.arm_pose[2] = max(-2.2, min(2.2, self.arm_pose[2]))
+        self.arm_pose[3] = max(-1.8, min(1.8, self.arm_pose[3]))
+        self.arm_pose[4] = max(0.0, min(0.035, self.arm_pose[4]))
+
+        self.arm_pub.publish({
+            "pose": list(self.arm_pose),
+            "ts": time.time(),
+        })
 
     def set_ap_mode(self, mode_name: str):
         mapping = self.master.mode_mapping()
@@ -260,6 +295,21 @@ class RoverController:
             0, yaw_r,
         )
 
+    def send_heading_drive(self, vx_fwd: float, target_yaw: float):
+        """Command forward speed (m/s) and target NED heading (rad) in ArduRover GUIDED mode."""
+        type_mask = 0b0000101111000111
+        self.master.mav.set_position_target_local_ned_send(
+            0,
+            self.master.target_system,
+            self.master.target_component,
+            mavutil.mavlink.MAV_FRAME_BODY_OFFSET_NED,
+            type_mask,
+            0, 0, 0,
+            vx_fwd, 0.0, 0.0,
+            0, 0, 0,
+            target_yaw, 0.0,
+        )
+
     def send_local_ned_pos(self, north: float, east: float):
         """Command a ground waypoint (North, East) in ArduRover GUIDED mode."""
         type_mask = 0b0000111111111000
@@ -274,6 +324,16 @@ class RoverController:
             0, 0, 0,
             0, 0,
         )
+
+    def _lazy_read(self, sub_attr: str, topic_name: str):
+        sub = getattr(self, sub_attr)
+        if sub is None:
+            try:
+                sub = self.node.subscriber(topic_name)
+                setattr(self, sub_attr, sub)
+            except Exception:
+                return None
+        return sub.recv(timeout=0.0) if hasattr(sub, "recv") else sub.read()
 
     def poll_telemetry(self):
         while True:
@@ -300,33 +360,24 @@ class RoverController:
                 if "using GPS" in msg.text:
                     self.ekf_pos_ok = True
 
-        detections = None
-        if hasattr(self.sub, "recv"):
-            detections = self.sub.recv(timeout=0.0)
-        elif hasattr(self.sub, "read"):
-            detections = self.sub.read()
-
+        detections = self.sub.recv(timeout=0.0) if hasattr(self.sub, "recv") else self.sub.read()
         if detections is not None:
             self.visible_markers = {int(d[0]): d for d in detections}
 
-        if self.cmd_sub is None:
-            try:
-                self.cmd_sub = self.node.subscriber(CMD_TOPIC)
-            except Exception:
-                self.cmd_sub = None
+        wrist_dets = self._lazy_read("wrist_sub", WRIST_TOPIC)
+        if wrist_dets is not None:
+            self.wrist_markers = {int(d[0]): d for d in wrist_dets}
 
-        cmd_msg = None
-        if self.cmd_sub is not None:
-            if hasattr(self.cmd_sub, "recv"):
-                cmd_msg = self.cmd_sub.recv(timeout=0.0)
-            elif hasattr(self.cmd_sub, "read"):
-                cmd_msg = self.cmd_sub.read()
+        score_msg = self._lazy_read("score_sub", TASK_SCORE_TOPIC)
+        if isinstance(score_msg, dict):
+            self.task_status = score_msg
 
-
+        cmd_msg = self._lazy_read("cmd_sub", CMD_TOPIC)
         if isinstance(cmd_msg, dict) and cmd_msg.get("target") == "rover":
             ts = float(cmd_msg.get("ts", 0.0))
             if ts > self.last_cmd_ts and cmd_msg.get("cmd") == "GOTO_QUAD":
                 self.last_cmd_ts = ts
+                self.pivot_dir = 0
                 self.quad_target_ned = (float(cmd_msg["north"]), float(cmd_msg["east"]))
                 self.arm_stage = None
                 self.set_ap_mode("GUIDED")
@@ -335,12 +386,11 @@ class RoverController:
                     f"[CMD] Driving to Drone at ({self.quad_target_ned[0]:.2f}N, {self.quad_target_ned[1]:.2f}E)..."
                 )
 
-
     def poll_joystick(self):
         """Read PS3 controller buttons and analog sticks."""
         pressed = self.joy.poll()
         for btn in pressed:
-            if btn == 7:
+            if btn == BTN_R2:
                 self.vx = self.yaw_rate = 0.0
                 self.joy_active = False
                 self.joy.close()
@@ -407,7 +457,7 @@ class RoverController:
         now = time.monotonic()
         if key == 27:  # ESC
             return False
-        if key == 9:
+        if key == 9:   # Tab -> Toggle PS3 controller ownership
             if get_active_vehicle() == VEHICLE_ID:
                 self.vx = self.yaw_rate = 0.0
                 self.joy_active = False
@@ -420,6 +470,7 @@ class RoverController:
                 self.status_msg = "[Tab] Claimed PS3 controller for ROVER"
             return True
 
+        # Rover Drive Modes
         if key == ord("1"):
             self.control_mode = "MANUAL"
             self.vx = self.yaw_rate = 0.0
@@ -446,10 +497,64 @@ class RoverController:
             self.status_msg = "[6] Auto-Touring all 4 ground zones!"
             return True
 
+        # Arm Pose Presets
+        elif key == ord("7"):
+            self.send_arm_pose("STOW")
+            self.status_msg = "[7] Arm -> STOW"
+            return True
+        elif key == ord("8"):
+            self.send_arm_pose("PRE_GRASP")
+            self.status_msg = "[8] Arm -> PRE_GRASP"
+            return True
+        elif key == ord("9"):
+            self.send_arm_pose("USB_ALIGN")
+            self.status_msg = "[9] Arm -> USB_ALIGN"
+            return True
+        elif key == ord("0"):
+            self.send_arm_pose("SOIL_DIG")
+            self.status_msg = "[0] Arm -> SOIL_DIG"
+            return True
+        elif key == ord("-"):
+            self.send_arm_pose("BIN_DROP")
+            self.status_msg = "[-] Arm -> BIN_DROP"
+            return True
+
+        # Manual Arm Joint Jogging & Gripper Toggle
+        elif key in (ord("g"), ord("G")):
+            self.arm_pose[4] = 0.0 if self.arm_pose[4] > 0.015 else 0.035
+            self.send_arm_pose()
+            state = "OPEN" if self.arm_pose[4] > 0.015 else "CLOSED"
+            self.status_msg = f"[G] Gripper {state} ({self.arm_pose[4]:.3f}m)"
+            return True
+        elif key in (ord("i"), ord("I")):
+            self.arm_pose[1] += 0.08
+            self.send_arm_pose()
+            return True
+        elif key in (ord("k"), ord("K")):
+            self.arm_pose[1] -= 0.08
+            self.send_arm_pose()
+            return True
+        elif key in (ord("u"), ord("U")):
+            self.arm_pose[2] += 0.08
+            self.send_arm_pose()
+            return True
+        elif key in (ord("o"), ord("O")):
+            self.arm_pose[2] -= 0.08
+            self.send_arm_pose()
+            return True
+        elif key in (ord("j"), ord("J")):
+            self.arm_pose[0] += 0.10
+            self.send_arm_pose()
+            return True
+        elif key in (ord("l"), ord("L")):
+            self.arm_pose[0] -= 0.10
+            self.send_arm_pose()
+            return True
+
         if key in (ord("t"), ord("T")):
             self.start_arming()
             return True
-        elif key in (ord("l"), ord("L"), ord(" ")):
+        elif key == ord(" "):
             self.arm_stage = None
             self.control_mode = "MANUAL"
             self.vx = self.yaw_rate = 0.0
@@ -655,18 +760,45 @@ class RoverController:
                     self.status_msg = "ID 3 Drop Complete -> Ready"
                 else:
                     self.send_body_drive(-0.50, 0.0)
+
         elif self.control_mode == "GOTO_QUAD":
             target_n, target_e = self.quad_target_ned
-            dist = math.hypot(target_n - self.pos_ned[0], target_e - self.pos_ned[1])
+            dn = target_n - self.pos_ned[0]
+            de = target_e - self.pos_ned[1]
+            dist = math.hypot(dn, de)
+
             if dist <= RENDEZVOUS_TOL_M:
                 self.control_mode = "MANUAL"
+                self.pivot_dir = 0
                 self.send_body_drive(0.0, 0.0)
                 self.set_ap_mode("HOLD")
                 self.status_msg = f"Arrived at Drone ({dist:.2f}m away) -> HOLD"
             else:
-                self.send_local_ned_pos(target_n, target_e)
-                self.status_msg = f"En route to Drone ({target_n:.1f}N, {target_e:.1f}E) | Dist: {dist:.2f}m"
+                desired_yaw = math.atan2(de, dn)
+                yaw_err = math.atan2(
+                    math.sin(desired_yaw - self.yaw),
+                    math.cos(desired_yaw - self.yaw),
+                )
 
+                if abs(yaw_err) > math.radians(140.0):
+                    if self.pivot_dir == 0:
+                        self.pivot_dir = 1 if yaw_err >= 0 else -1
+                elif abs(yaw_err) < math.radians(35.0):
+                    self.pivot_dir = 0
+
+                if self.pivot_dir != 0:
+                    step_yaw = self.yaw + self.pivot_dir * math.radians(60.0)
+                    self.send_heading_drive(0.0, step_yaw)
+                elif abs(yaw_err) > math.radians(35.0):
+                    self.send_heading_drive(0.0, desired_yaw)
+                else:
+                    vx_cmd = min(MAX_FWD_SPEED * 0.75, max(0.35, 0.85 * dist)) * math.cos(yaw_err)
+                    self.send_heading_drive(vx_cmd, desired_yaw)
+
+                self.status_msg = (
+                    f"Going to Drone ({target_n:.1f}N, {target_e:.1f}E) | "
+                    f"Dist: {dist:.2f}m | Hdg err: {math.degrees(yaw_err):+.0f}deg"
+                )
 
 
 def safe_addstr(stdscr, row: int, col: int, text: str):
@@ -710,18 +842,35 @@ def ui_loop(stdscr):
                 )
                 safe_addstr(stdscr, 2, 0, f"PS3/Joy: {ctrl.joy.name[:45]}")
 
-                if ctrl.visible_markers:
-                    summary = " | ".join(
-                        f"ID {mid}:({d[1]:+.1f},{d[2]:+.1f},{d[3]:.1f}m)"
-                        for mid, d in sorted(ctrl.visible_markers.items())
-                    )
-                    safe_addstr(stdscr, 3, 0, f"Detected: {summary}")
-                else:
-                    safe_addstr(stdscr, 3, 0, "Detected: None")
+                front_str = (
+                    " ".join(f"ID{m}:({d[1]:+.1f},{d[3]:.1f}m)" for m, d in sorted(ctrl.visible_markers.items()))
+                    if ctrl.visible_markers else "None"
+                )
+                wrist_str = (
+                    " ".join(f"ID{m}:({d[1]:+.2f},{d[2]:+.2f},{d[3]:.2f}m)" for m, d in sorted(ctrl.wrist_markers.items()))
+                    if ctrl.wrist_markers else "None"
+                )
+                safe_addstr(stdscr, 3, 0, f"Front Cam: {front_str} | Wrist Cam: {wrist_str}")
 
-                safe_addstr(stdscr, 5, 0, "PS3 Tasks: [X/2] ID0 Dock | [O/3] ID1 Orbit | [Sq/4] ID2 Scan | [Tri/5] ID3 Drop")
-                safe_addstr(stdscr, 6, 0, "Drive    : [Start/T] Arm  | [Sel/L] Park  | [R1/6] Auto Tour | [L1/Space] E-Brake")
-                safe_addstr(stdscr, 8, 0, f"Status: {ctrl.status_msg}")
+                p = ctrl.arm_pose
+                safe_addstr(
+                    stdscr, 4, 0,
+                    f"Arm [{ctrl.arm_preset_name}]: Yaw={p[0]:+.2f} Sh={p[1]:+.2f} El={p[2]:+.2f} Wr={p[3]:+.2f} Grip={p[4]:.3f}m",
+                )
+
+                ts = ctrl.task_status
+                if ts:
+                    safe_addstr(
+                        stdscr, 5, 0,
+                        f"Tasks: USB={ts.get('usb_inserted')} ({ts.get('usb_dist_m', 0):.3f}m) | "
+                        f"Switch={ts.get('switch_flipped')} | RockInBin={ts.get('rock_collected')} ({ts.get('rock_bin_dist_m', 0):.3f}m)",
+                    )
+                else:
+                    safe_addstr(stdscr, 5, 0, "Tasks: Waiting for bridge telemetry...")
+
+                safe_addstr(stdscr, 7, 0, "Drive: [Start/T] Arm | [1] Man | [2-5] ID0-3 | [6] Tour | [Space] Brake")
+                safe_addstr(stdscr, 8, 0, "Arm  : [7] Stow | [8] PreGrasp | [9] USB | [0] Soil | [-] Bin | [G] Grip | [I/K/U/O/J/L] Jog")
+                safe_addstr(stdscr, 10, 0, f"Status: {ctrl.status_msg}")
                 stdscr.refresh()
 
             time.sleep(0.01)

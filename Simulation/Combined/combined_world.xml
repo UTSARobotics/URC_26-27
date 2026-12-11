@@ -1,7 +1,10 @@
 <mujoco model="combined_quad_rover">
     <compiler coordinate="local" inertiafromgeom="true"/>
-    <option timestep="0.0015" gravity="0 0 -9.81"/>
+    <option timestep="0.002" gravity="0 0 -9.81"/>
 
+    <default>
+        <geom solref="0.02 1.0" solimp="0.9 0.95 0.001"/>
+    </default>
 
     <asset>
         <texture name="aruco_tex0" type="2d" file="aruco_id0.png"/>
@@ -21,7 +24,7 @@
         <light pos="0 0 8" dir="0 0 -1"/>
         <geom name="floor" type="plane" size="15 15 0.1" rgba="0.78 0.76 0.72 1" friction="1.0 0.005 0.0001"/>
 
-        <!-- Ground ArUco Markers -->
+        <!-- ================= GROUND ARUCO WAYPOINT MARKERS ================= -->
         <!-- ID 0: North (+3.0m Y in MuJoCo ENU) -->
         <body name="aruco_target_0" pos="0.0 3.0 0.005">
             <geom type="box" size="0.14 0.14 0.005" material="aruco_mat0" contype="0" conaffinity="0"/>
@@ -42,8 +45,64 @@
             <geom type="box" size="0.14 0.14 0.005" material="aruco_mat3" contype="0" conaffinity="0"/>
         </body>
 
+        <!-- ================= TASK 1: EQUIPMENT SERVICING PANEL & USB STICK ================= -->
+        <body name="equipment_station" pos="2.5 2.5 0.0" euler="0 0 -135">
+            <geom name="station_base" type="box" pos="0 0 0.15" size="0.30 0.45 0.15" rgba="0.35 0.38 0.42 1"/>
+            <geom name="panel_backboard" type="box" pos="0.18 0 0.48" size="0.02 0.35 0.18" rgba="0.20 0.22 0.25 1"/>
+
+            <!-- Panel ArUco Marker (ID 1) for Wrist/Front Cam Alignment -->
+            <geom name="panel_aruco" type="box" pos="0.158 0 0.56" size="0.002 0.08 0.08" material="aruco_mat1" contype="0" conaffinity="0"/>
+
+            <!-- USB Port Housing -->
+            <geom name="usb_port_top" type="box" pos="0.14 -0.10 0.435" size="0.04 0.045 0.01" rgba="0.1 0.6 0.9 1"/>
+            <geom name="usb_port_bot" type="box" pos="0.14 -0.10 0.365" size="0.04 0.045 0.01" rgba="0.1 0.6 0.9 1"/>
+            <geom name="usb_port_left" type="box" pos="0.14 -0.065 0.40" size="0.04 0.01 0.025" rgba="0.1 0.6 0.9 1"/>
+            <geom name="usb_port_right" type="box" pos="0.14 -0.135 0.40" size="0.04 0.01 0.025" rgba="0.1 0.6 0.9 1"/>
+            <site name="usb_port_site" pos="0.15 -0.10 0.40" size="0.015" rgba="0 1 0 0.8"/>
+
+            <!-- Interactive Toggle Switch -->
+            <body name="panel_switch_lever" pos="0.15 0.12 0.42">
+                <joint name="panel_switch_joint" type="hinge" axis="0 1 0" range="-0.6 0.6" damping="0.2"/>
+                <geom type="capsule" fromto="0 0 0  -0.06 0 0.04" size="0.012" rgba="0.9 0.2 0.2 1" mass="0.05"/>
+                <site name="switch_tip_site" pos="-0.06 0 0.04" size="0.01"/>
+            </body>
+        </body>
+
+        <!-- Graspable USB Drive -->
+        <body name="usb_stick" pos="2.28 2.28 0.325" euler="0 0 45">
+            <freejoint name="usb_stick_joint"/>
+            <geom name="usb_body" type="box" size="0.045 0.018 0.012" rgba="0.95 0.75 0.1 1" mass="0.06" friction="1.5 0.01 0.001"/>
+            <geom name="usb_plug" type="box" pos="0.06 0 0" size="0.018 0.012 0.008" rgba="0.8 0.82 0.85 1" mass="0.02" friction="0.4 0.005 0.001"/>
+            <site name="usb_tip_site" pos="0.078 0 0" size="0.008" rgba="0 1 1 1"/>
+        </body>
+
+        <!-- ================= TASK 2: SOIL & ROCK SAMPLING ZONE ================= -->
+        <body name="soil_sample_zone" pos="-2.5 -2.5 0.0">
+            <geom name="soil_bed" type="cylinder" pos="0 0 0.015" size="0.45 0.015" rgba="0.62 0.46 0.30 1" friction="1.2 0.01 0.001"/>
+            <geom name="soil_zone_aruco" type="box" pos="0.32 0.32 0.005" size="0.12 0.12 0.005" material="aruco_mat2" contype="0" conaffinity="0"/>
+            <site name="soil_scoop_site" pos="0 0 0.03" size="0.04" rgba="0.8 0.5 0.2 0.5"/>
+        </body>
+
+        <!-- Graspable Mineral / Soil Rock Sample -->
+        <body name="soil_rock_sample" pos="-2.45 -2.45 0.055">
+            <freejoint name="soil_rock_joint"/>
+            <geom name="rock_geom" type="box" size="0.022 0.022 0.022" rgba="0.35 0.55 0.45 1" mass="0.08" friction="1.6 0.01 0.001"/>
+            <site name="rock_center_site" pos="0 0 0" size="0.01"/>
+        </body>
+
+        <!-- ================= ARENA OBSTACLE BOULDERS ================= -->
+        <body name="obstacle_rock_1" pos="1.6 -1.5 0.08">
+            <geom type="ellipsoid" size="0.28 0.22 0.09" rgba="0.45 0.43 0.40 1"/>
+        </body>
+        <body name="obstacle_rock_2" pos="-1.5 1.4 0.08">
+            <geom type="ellipsoid" size="0.25 0.30 0.10" rgba="0.45 0.43 0.40 1"/>
+        </body>
+        <body name="obstacle_rock_3" pos="0.2 1.6 0.07">
+            <geom type="ellipsoid" size="0.20 0.18 0.07" rgba="0.45 0.43 0.40 1"/>
+        </body>
+
         <!-- ================= QUADCOPTER (Spawned at X = -1.0m) ================= -->
-        <body name="quadcopter" pos="-1.0 0.0 0.06">
+        <body name="quadcopter" pos="-1.0 0.0 0.0405">
             <freejoint name="quad_root"/>
             <geom type="box" size="0.15 0.15 0.04" rgba="0.1 0.5 0.8 1" mass="1.0"/>
             <camera name="down_cam" pos="0.1 0 -0.05" euler="0 0 -90" fovy="75"/>
@@ -61,20 +120,29 @@
             <site name="quad_imu_site" pos="0 0 0" size="0.01" rgba="1 0 0 1"/>
         </body>
 
-        <!-- ================= ROVER (Spawned at X = +1.0m) ================= -->
+        <!-- ================= ROVER + 5-DOF MANIPULATOR ARM (Spawned at X = +1.0m) ================= -->
         <body name="rover" pos="1.0 0.0 0.14">
             <freejoint name="rover_root"/>
-            <geom name="chassis" type="box" size="0.24 0.16 0.06" rgba="0.85 0.35 0.1 1" mass="4.0"/>
+            <geom name="chassis" type="box" size="0.24 0.16 0.06" rgba="0.85 0.35 0.1 1" mass="4.5"/>
 
-            <!-- Roof-mounted ArUco pad so the Quadcopter can visually track/land on the Rover -->
-            <geom name="rover_roof_marker" type="box" pos="-0.04 0 0.062" size="0.11 0.11 0.002" material="aruco_mat0" contype="0" conaffinity="0"/>
+            <!-- Roof-mounted ArUco pad for Quadcopter rendezvous/landing -->
+            <geom name="rover_roof_marker" type="box" pos="-0.10 0 0.062" size="0.09 0.09 0.002" material="aruco_mat0" contype="0" conaffinity="0"/>
 
-            <!-- Forward Camera mast -->
-            <geom name="mast" type="cylinder" fromto="0.18 0 0.06  0.18 0 0.24" size="0.015" rgba="0.15 0.15 0.15 1" mass="0.1"/>
-            <camera name="front_cam" pos="0.20 0 0.24" euler="0 -62 -90" fovy="78"/>
+            <!-- Rear Sample Cache Bin -->
+            <geom name="bin_floor" type="box" pos="-0.18 0.10 0.065" size="0.05 0.05 0.005" rgba="0.2 0.2 0.2 1"/>
+            <geom name="bin_wall_f" type="box" pos="-0.13 0.10 0.085" size="0.005 0.055 0.02" rgba="0.25 0.25 0.25 1"/>
+            <geom name="bin_wall_b" type="box" pos="-0.23 0.10 0.085" size="0.005 0.055 0.02" rgba="0.25 0.25 0.25 1"/>
+            <geom name="bin_wall_l" type="box" pos="-0.18 0.15 0.085" size="0.05 0.005 0.02" rgba="0.25 0.25 0.25 1"/>
+            <geom name="bin_wall_r" type="box" pos="-0.18 0.05 0.085" size="0.05 0.005 0.02" rgba="0.25 0.25 0.25 1"/>
+            <site name="sample_bin_site" pos="-0.18 0.10 0.08" size="0.03" rgba="0 1 0 0.4"/>
+
+            <!-- Forward Navigation Camera Mast -->
+            <geom name="mast" type="cylinder" fromto="0.18 0.11 0.06  0.18 0.11 0.26" size="0.012" rgba="0.15 0.15 0.15 1" mass="0.08"/>
+            <camera name="front_cam" pos="0.20 0.11 0.26" euler="0 -62 -90" fovy="78"/>
 
             <site name="rover_imu_site" pos="0 0 0.02" size="0.015" rgba="1 0 0 1"/>
 
+            <!-- Rover Wheels -->
             <body name="wheel_fl" pos="0.16 0.20 -0.04">
                 <joint name="joint_fl" type="hinge" axis="0 1 0" damping="0.15"/>
                 <geom type="cylinder" size="0.10 0.035" euler="90 0 0" rgba="0.12 0.12 0.12 1" mass="0.4" friction="1.2 0.01 0.001"/>
@@ -91,6 +159,41 @@
                 <joint name="joint_rr" type="hinge" axis="0 1 0" damping="0.15"/>
                 <geom type="cylinder" size="0.10 0.035" euler="90 0 0" rgba="0.12 0.12 0.12 1" mass="0.4" friction="1.2 0.01 0.001"/>
             </body>
+
+            <!-- 5-DOF Robotic Arm + Parallel Gripper -->
+            <body name="arm_base" pos="0.12 -0.03 0.06">
+                <joint name="arm_yaw" type="hinge" axis="0 0 1" range="-2.6 2.6" damping="1.5"/>
+                <geom type="cylinder" pos="0 0 0.025" size="0.035 0.025" rgba="0.2 0.2 0.22 1" mass="0.25"/>
+
+                <body name="arm_upper" pos="0 0 0.05">
+                    <joint name="arm_shoulder" type="hinge" axis="0 1 0" range="-1.4 1.4" damping="2.0"/>
+                    <geom type="capsule" fromto="0 0 0  0 0 0.22" size="0.022" rgba="0.9 0.55 0.1 1" mass="0.30"/>
+
+                    <body name="arm_forearm" pos="0 0 0.22">
+                        <joint name="arm_elbow" type="hinge" axis="0 1 0" range="-2.2 2.2" damping="1.5"/>
+                        <geom type="capsule" fromto="0 0 0  0.20 0 0" size="0.018" rgba="0.25 0.28 0.32 1" mass="0.22"/>
+
+                        <body name="arm_wrist" pos="0.20 0 0">
+                            <joint name="arm_wrist_pitch" type="hinge" axis="0 1 0" range="-1.8 1.8" damping="1.0"/>
+                            <geom type="box" pos="0.025 0 0" size="0.025 0.03 0.02" rgba="0.18 0.18 0.20 1" mass="0.12"/>
+                            <camera name="wrist_cam" pos="0.04 0 0.035" euler="0 -90 -90" fovy="70"/>
+                            <site name="ee_site" pos="0.09 0 0" size="0.008" rgba="1 0 1 1"/>
+
+                            <!-- Parallel Gripper Left Jaw (+Y) -->
+                            <body name="gripper_left_jaw" pos="0.055 0.005 0">
+                                <joint name="grip_left" type="slide" axis="0 1 0" range="0.0 0.035" damping="1.0"/>
+                                <geom type="box" pos="0.035 0.006 0" size="0.035 0.005 0.014" rgba="0.1 0.7 0.9 1" mass="0.05" friction="2.0 0.02 0.002"/>
+                            </body>
+
+                            <!-- Parallel Gripper Right Jaw (-Y) -->
+                            <body name="gripper_right_jaw" pos="0.055 -0.005 0">
+                                <joint name="grip_right" type="slide" axis="0 -1 0" range="0.0 0.035" damping="1.0"/>
+                                <geom type="box" pos="0.035 -0.006 0" size="0.035 0.005 0.014" rgba="0.1 0.7 0.9 1" mass="0.05" friction="2.0 0.02 0.002"/>
+                            </body>
+                        </body>
+                    </body>
+                </body>
+            </body>
         </body>
     </worldbody>
 
@@ -106,6 +209,14 @@
         <motor name="motor_fr" joint="joint_fr" gear="3.5" ctrllimited="true" ctrlrange="-1 1"/>
         <motor name="motor_rl" joint="joint_rl" gear="3.5" ctrllimited="true" ctrlrange="-1 1"/>
         <motor name="motor_rr" joint="joint_rr" gear="3.5" ctrllimited="true" ctrlrange="-1 1"/>
+
+        <!-- Indices 8..13: Rover 5-DOF Arm & Parallel Gripper Position Servos -->
+        <position name="act_arm_yaw" joint="arm_yaw" kp="25" ctrllimited="true" ctrlrange="-2.6 2.6"/>
+        <position name="act_arm_shoulder" joint="arm_shoulder" kp="45" ctrllimited="true" ctrlrange="-1.4 1.4"/>
+        <position name="act_arm_elbow" joint="arm_elbow" kp="35" ctrllimited="true" ctrlrange="-2.2 2.2"/>
+        <position name="act_arm_wrist" joint="arm_wrist_pitch" kp="20" ctrllimited="true" ctrlrange="-1.8 1.8"/>
+        <position name="act_grip_left" joint="grip_left" kp="80" ctrllimited="true" ctrlrange="0.0 0.035"/>
+        <position name="act_grip_right" joint="grip_right" kp="80" ctrllimited="true" ctrlrange="0.0 0.035"/>
     </actuator>
 
     <sensor>
@@ -114,5 +225,13 @@
 
         <gyro name="rover_gyro" site="rover_imu_site"/>
         <accelerometer name="rover_accel" site="rover_imu_site"/>
+
+        <!-- Competition Task Scoring Sensors -->
+        <framepos name="usb_tip_pos" objtype="site" objname="usb_tip_site"/>
+        <framepos name="usb_port_pos" objtype="site" objname="usb_port_site"/>
+        <framepos name="rock_pos" objtype="site" objname="rock_center_site"/>
+        <framepos name="bin_pos" objtype="site" objname="sample_bin_site"/>
+        <jointpos name="switch_angle" joint="panel_switch_joint"/>
     </sensor>
 </mujoco>
+
