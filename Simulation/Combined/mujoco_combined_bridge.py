@@ -3,6 +3,7 @@ import math
 import select
 import socket
 import struct
+import threading
 import time
 
 import cv2
@@ -22,7 +23,7 @@ ROVER_TOPIC = "rover_aruco_detections"
 
 # Camera & Vision Settings
 WIDTH, HEIGHT = 320, 240
-CAM_HZ = 5.0
+CAM_HZ = 10.0
 QUAD_FOVY_DEG = 75.0
 ROVER_FOVY_DEG = 78.0
 MARKER_SIZE = 0.28 * (200.0 / 280.0)
@@ -146,28 +147,24 @@ def detect_from_camera(renderer, data, cam_name, detector, obj_pts, cam_mat, dis
     return detections
 
 
-def main():
-    if not hasattr(cv2, "aruco"):
-        raise RuntimeError("Install opencv-contrib-python in your active virtual environment.")
+class SharedSimState:
+    """Thread-safe snapshot buffer for decoupling physics lockstep from offscreen rendering."""
 
-    model = mujoco.MjModel.from_xml_path("combined_world.xml")
-    data = mujoco.MjData(model)
+    def __init__(self, model):
+        self.lock = threading.Lock()
+        self.qpos = np.zeros(model.nq, dtype=np.float64)
+        self.qvel = np.zeros(model.nv, dtype=np.float64)
+        self.sim_time = 0.0
+        self.quad_dets = []
+        self.rover_dets = []
+        self.running = True
 
-    # Resolve body, joint qvel offsets, and sensor IDs
-    quad_body = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "quadcopter")
-    rover_body = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "rover")
 
-    quad_jnt = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "quad_root")
-    rover_jnt = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "rover_root")
-    quad_qvel_adr = model.jnt_dofadr[quad_jnt]
-    rover_qvel_adr = model.jnt_dofadr[rover_jnt]
-
-    quad_gyro = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SENSOR, "quad_gyro")
-    quad_accel = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SENSOR, "quad_accel")
-    rover_gyro = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SENSOR, "rover_gyro")
-    rover_accel = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SENSOR, "rover_accel")
-
+def camera_worker(model, shared, quad_pub, rover_pub, node):
+    """Background worker owning its own MjData and OpenGL Renderer."""
+    cam_data = mujoco.MjData(model)
     renderer = mujoco.Renderer(model, height=HEIGHT, width=WIDTH)
+
     quad_cam_mat = make_camera_matrix(QUAD_FOVY_DEG)
     rover_cam_mat = make_camera_matrix(ROVER_FOVY_DEG)
     dist_coeffs = np.zeros((5, 1), dtype=np.float64)
@@ -189,9 +186,83 @@ def main():
         [-half, -half, 0.0],
     ], dtype=np.float32)
 
+    period = 1.0 / CAM_HZ
+    try:
+        while shared.running and node.ok():
+            t0 = time.perf_counter()
+
+            # Copy latest physics state in microseconds
+            with shared.lock:
+                cam_data.qpos[:] = shared.qpos
+                cam_data.qvel[:] = shared.qvel
+                cam_data.time = shared.sim_time
+
+            # Compute kinematics (xpos/xmat) for camera poses without advancing physics
+            mujoco.mj_forward(model, cam_data)
+
+            q_dets = detect_from_camera(
+                renderer, cam_data, "down_cam", detector, obj_pts,
+                quad_cam_mat, dist_coeffs, "Quad Downward Cam"
+            )
+            r_dets = detect_from_camera(
+                renderer, cam_data, "front_cam", detector, obj_pts,
+                rover_cam_mat, dist_coeffs, "Rover Forward Cam"
+            )
+
+            quad_pub.publish(q_dets)
+            rover_pub.publish(r_dets)
+
+            with shared.lock:
+                shared.quad_dets = q_dets
+                shared.rover_dets = r_dets
+
+            if SHOW_OPENCV_WINDOWS:
+                cv2.waitKey(1)
+
+            elapsed = time.perf_counter() - t0
+            if elapsed < period:
+                time.sleep(period - elapsed)
+    finally:
+        renderer.close()
+        if SHOW_OPENCV_WINDOWS:
+            cv2.destroyAllWindows()
+
+
+def main():
+    if not hasattr(cv2, "aruco"):
+        raise RuntimeError("Install opencv-contrib-python in your active virtual environment.")
+
+    model = mujoco.MjModel.from_xml_path("combined_world.xml")
+    data = mujoco.MjData(model)
+
+    quad_body = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "quadcopter")
+    rover_body = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "rover")
+
+    quad_jnt = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "quad_root")
+    rover_jnt = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "rover_root")
+    quad_qvel_adr = model.jnt_dofadr[quad_jnt]
+    rover_qvel_adr = model.jnt_dofadr[rover_jnt]
+
+    quad_gyro = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SENSOR, "quad_gyro")
+    quad_accel = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SENSOR, "quad_accel")
+    rover_gyro = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SENSOR, "rover_gyro")
+    rover_accel = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SENSOR, "rover_accel")
+
     node = rose.Node("combined_world_bridge")
     quad_pub = node.publisher(QUAD_TOPIC, message_size=1024, rate=30)
     rover_pub = node.publisher(ROVER_TOPIC, message_size=1024, rate=30)
+
+    shared = SharedSimState(model)
+    with shared.lock:
+        shared.qpos[:] = data.qpos
+        shared.qvel[:] = data.qvel
+
+    cam_thread = threading.Thread(
+        target=camera_worker,
+        args=(model, shared, quad_pub, rover_pub, node),
+        daemon=True,
+    )
+    cam_thread.start()
 
     quad_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     quad_sock.bind((LISTEN_IP, QUAD_PORT))
@@ -202,7 +273,7 @@ def main():
     rover_sock.setblocking(False)
 
     print(f"Combined MuJoCo Bridge listening on Quad:{QUAD_PORT} & Rover:{ROVER_PORT}")
-    print(f"Publishing ROS3 topics '{QUAD_TOPIC}' and '{ROVER_TOPIC}'")
+    print(f"Publishing ROS3 topics '{QUAD_TOPIC}' and '{ROVER_TOPIC}' (Threaded Renderer)")
 
     quad_addr = None
     rover_addr = None
@@ -212,10 +283,7 @@ def main():
     try:
         with mujoco.viewer.launch_passive(model, data) as viewer:
             last_sync = time.perf_counter()
-            last_cam = time.perf_counter()
             last_report = 0.0
-            quad_dets = []
-            rover_dets = []
 
             while viewer.is_running() and node.ok():
                 readable, _, _ = select.select([quad_sock, rover_sock], [], [], 0.001)
@@ -234,16 +302,19 @@ def main():
                         except BlockingIOError:
                             break
 
-
-                # Step physics when all connected SITL instances have delivered their packet
-                can_step = (quad_ready and rover_ready) or (
-                    quad_ready and rover_addr is None
-                ) or (
-                    rover_ready and quad_addr is None
+                can_step = (
+                    (quad_ready and rover_ready)
+                    or (quad_ready and rover_addr is None)
+                    or (rover_ready and quad_addr is None)
                 )
 
                 if can_step:
                     mujoco.mj_step(model, data)
+
+                    with shared.lock:
+                        shared.qpos[:] = data.qpos
+                        shared.qvel[:] = data.qvel
+                        shared.sim_time = data.time
 
                     if quad_ready and quad_addr is not None:
                         msg = build_sensor_json(
@@ -260,40 +331,28 @@ def main():
                         rover_ready = False
 
                 now = time.perf_counter()
-                if now - last_cam >= 1.0 / CAM_HZ:
-                    last_cam = now
-                    quad_dets = detect_from_camera(
-                        renderer, data, "down_cam", detector, obj_pts,
-                        quad_cam_mat, dist_coeffs, "Quad Downward Cam"
-                    )
-                    rover_dets = detect_from_camera(
-                        renderer, data, "front_cam", detector, obj_pts,
-                        rover_cam_mat, dist_coeffs, "Rover Forward Cam"
-                    )
-                    quad_pub.publish(quad_dets)
-                    rover_pub.publish(rover_dets)
-                    if SHOW_OPENCV_WINDOWS:
-                        cv2.waitKey(1)
+                if now - last_sync >= 1.0 / 30.0:
+                    viewer.sync()
+                    last_sync = now
 
                 now_mono = time.monotonic()
                 if now_mono - last_report >= 1.0:
+                    with shared.lock:
+                        q_dets = list(shared.quad_dets)
+                        r_dets = list(shared.rover_dets)
                     q_pos = data.xpos[quad_body].round(2)
                     r_pos = data.xpos[rover_body][:2].round(2)
                     print(
-                        f"Quad pos={q_pos} det={quad_dets} | "
-                        f"Rover pos={r_pos} det={rover_dets}"
+                        f"Quad pos={q_pos} det={q_dets} | "
+                        f"Rover pos={r_pos} det={r_dets}"
                     )
                     last_report = now_mono
-
-                if now - last_sync >= 1.0 / 60.0:
-                    viewer.sync()
-                    last_sync = now
     finally:
-        renderer.close()
-        if SHOW_OPENCV_WINDOWS:
-            cv2.destroyAllWindows()
+        shared.running = False
+        cam_thread.join(timeout=1.5)
         quad_sock.close()
         rover_sock.close()
+
 
 if __name__ == "__main__":
     main()
