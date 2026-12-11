@@ -21,12 +21,12 @@ QUAD_TOPIC = "quad_aruco_detections"
 ROVER_TOPIC = "rover_aruco_detections"
 
 # Camera & Vision Settings
-WIDTH, HEIGHT = 480, 360
-CAM_HZ = 10.0
+WIDTH, HEIGHT = 320, 240
+CAM_HZ = 5.0
 QUAD_FOVY_DEG = 75.0
 ROVER_FOVY_DEG = 78.0
 MARKER_SIZE = 0.28 * (200.0 / 280.0)
-SHOW_OPENCV_WINDOWS = True
+SHOW_OPENCV_WINDOWS = False
 
 ENU_TO_NED = np.array([
     [0.0, 1.0,  0.0],
@@ -218,17 +218,22 @@ def main():
             rover_dets = []
 
             while viewer.is_running() and node.ok():
-                readable, _, _ = select.select([quad_sock, rover_sock], [], [], 0.02)
+                readable, _, _ = select.select([quad_sock, rover_sock], [], [], 0.001)
                 for s in readable:
-                    pkt, addr = s.recvfrom(2048)
-                    if s is quad_sock:
-                        apply_quad_pwm(pkt, data)
-                        quad_addr = addr
-                        quad_ready = True
-                    else:
-                        apply_rover_pwm(pkt, data)
-                        rover_addr = addr
-                        rover_ready = True
+                    while True:
+                        try:
+                            pkt, addr = s.recvfrom(2048)
+                            if s is quad_sock:
+                                apply_quad_pwm(pkt, data)
+                                quad_addr = addr
+                                quad_ready = True
+                            else:
+                                apply_rover_pwm(pkt, data)
+                                rover_addr = addr
+                                rover_ready = True
+                        except BlockingIOError:
+                            break
+
 
                 # Step physics when all connected SITL instances have delivered their packet
                 can_step = (quad_ready and rover_ready) or (

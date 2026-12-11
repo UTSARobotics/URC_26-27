@@ -54,6 +54,8 @@ PIDS+=($!)
 echo "[4/4] Waiting 5s for EKF3 and MAVLink heartbeats..."
 sleep 5
 
+echo "quad" > /tmp/urc_active_vehicle
+
 if command -v gnome-terminal >/dev/null 2>&1; then
     gnome-terminal --title="Quadcopter GCS (14551)" -- bash -c "source '$VENV_ACTIVATE' 2>/dev/null; python3 '$PROJ_DIR/quad_gcs.py'; exec bash"
     gnome-terminal --title="Rover GCS (14561)" -- bash -c "source '$VENV_ACTIVATE' 2>/dev/null; python3 '$PROJ_DIR/rover_gcs.py'; exec bash"

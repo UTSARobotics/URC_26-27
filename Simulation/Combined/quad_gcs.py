@@ -13,6 +13,10 @@ MAVLINK_CONN = "tcp:127.0.0.1:5760"
 ROS_TOPIC = "quad_aruco_detections"
 JOY_DEVICE = "/dev/input/js0"
 
+VEHICLE_ID = "quad"
+OTHER_VEHICLE_ID = "rover"
+ACTIVE_LOCK_FILE = "/tmp/urc_active_vehicle"
+
 # Manual Speeds (m/s and rad/s)
 MAX_XY_SPEED = 2.0
 MAX_Z_SPEED = 1.2
@@ -48,6 +52,24 @@ def apply_deadzone(val: float, dz: float = DEADZONE) -> float:
     sign = 1.0 if val > 0 else -1.0
     return sign * (abs(val) - dz) / (1.0 - dz)
 
+def get_active_vehicle() -> str:
+    try:
+        with open(ACTIVE_LOCK_FILE, "r") as f:
+            val = f.read().strip()
+            if val in ("quad", "rover"):
+                return val
+    except OSError:
+        pass
+    set_active_vehicle("quad")
+    return "quad"
+
+
+def set_active_vehicle(vehicle: str):
+    try:
+        with open(ACTIVE_LOCK_FILE, "w") as f:
+            f.write(vehicle)
+    except OSError:
+        pass
 
 class LinuxJoystick:
     """Zero-dependency reader for PS3 / Linux /dev/input/js0."""
@@ -62,6 +84,9 @@ class LinuxJoystick:
         self.try_open()
 
     def try_open(self):
+        if get_active_vehicle() != VEHICLE_ID:
+            self.name = "Inactive (Press R2 or Tab to claim)"
+            return
         if self.fd is not None or not os.path.exists(self.device):
             return
         try:
@@ -88,9 +113,15 @@ class LinuxJoystick:
         self.name = "None (Keyboard WASD)"
 
     def poll(self) -> list[int]:
+        if get_active_vehicle() != VEHICLE_ID:
+            if self.fd is not None:
+                self.close()
+            self.name = "Inactive (Press R2 or Tab to claim)"
+            return []
+
         now = time.monotonic()
         if self.fd is None:
-            if now - self.last_probe >= 1.0:
+            if now - self.last_probe >= 0.25:
                 self.last_probe = now
                 self.try_open()
             return []
@@ -264,7 +295,14 @@ class QuadController:
             # PS3 Linux joydev button indices:
             # 0 = Cross (X), 1 = Circle (O), 2 = Triangle, 3 = Square
             # 4 = L1, 5 = R1, 8 = Select, 9 = Start
-            if btn == 0:    # Cross (X) -> Task for Marker ID 0
+            if btn == 7:  # R2 -> Hand off controller to Rover GCS
+                self.vx = self.vy = self.vz = self.yaw_rate = 0.0
+                self.joy_active = False
+                self.joy.close()
+                set_active_vehicle(OTHER_VEHICLE_ID)
+                self.status_msg = "Controller handed off to ROVER [R2]"
+                return
+            elif btn == 0:    # Cross (X) -> Task for Marker ID 0
                 self.trigger_marker_task(0, "TASK_LAND_0", "Precision Land (ID 0)")
             elif btn == 1:  # Circle (O) -> Task for Marker ID 1
                 self.trigger_marker_task(1, "TASK_ORBIT_1", "360 Orbit Inspect (ID 1)")
@@ -333,6 +371,18 @@ class QuadController:
         now = time.monotonic()
         if key == 27:  # ESC
             return False
+        if key == 9:   # Tab -> Toggle PS3 controller ownership
+            if get_active_vehicle() == VEHICLE_ID:
+                self.vx = self.vy = self.vz = self.yaw_rate = 0.0
+                self.joy_active = False
+                self.joy.close()
+                set_active_vehicle(OTHER_VEHICLE_ID)
+                self.status_msg = "[Tab] Handed PS3 controller to ROVER"
+            else:
+                set_active_vehicle(VEHICLE_ID)
+                self.joy.try_open()
+                self.status_msg = "[Tab] Claimed PS3 controller for QUAD"
+            return True
 
         # Keyboard shortcuts matching PS3 buttons
         if key == ord("1"):
@@ -368,6 +418,7 @@ class QuadController:
             self.takeoff_stage = None
             self.control_mode = "MANUAL"
             self.set_ap_mode("LAND")
+            self.status_msg = "[L] Landing..."
             return True
         elif key == ord(" "):
             self.takeoff_stage = None
@@ -631,7 +682,8 @@ def ui_loop(stdscr):
                 last_tick = now
 
                 stdscr.erase()
-                safe_addstr(stdscr, 0, 0, "=== URC Quadcopter GCS (PS3 Controller + Multi-ArUco Tasks) ===")
+                state_tag = "[ACTIVE]" if get_active_vehicle() == VEHICLE_ID else "[STANDBY]"
+                safe_addstr(stdscr, 0, 0, f"=== URC Rover GCS {state_tag} (R2/Tab to Switch) ===")
                 safe_addstr(
                     stdscr, 1, 0,
                     f"AP: {ctrl.ap_mode:<8} | Armed: {ctrl.armed} | Alt: {ctrl.alt_m:.2f}m | Mode: {ctrl.control_mode}",
