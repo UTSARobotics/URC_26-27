@@ -80,7 +80,7 @@ def make_camera_matrix(fovy_deg: float) -> np.ndarray:
     ], dtype=np.float64)
 
 
-def detect_from_camera(renderer, data, cam_name, detector, cam_mat, dist_coeffs, win_title=None):
+def detect_from_camera(renderer, data, cam_name, detector, cam_mat, dist_coeffs):
     renderer.update_scene(data, camera=cam_name)
     rgb = renderer.render()
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
@@ -100,13 +100,16 @@ def detect_from_camera(renderer, data, cam_name, detector, cam_mat, dist_coeffs,
                 x, y, z = tvec.flatten()
                 detections.append([mid, float(x), float(y), float(z)])
 
-    if SHOW_OPENCV_WINDOWS and win_title:
-        bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-        if ids is not None:
-            cv2.aruco.drawDetectedMarkers(bgr, corners, ids)
-        cv2.imshow(win_title, bgr)
+    # Create annotated PiP thumbnail (RGB) for the main MuJoCo viewer
+    thumb = cv2.resize(rgb, (213, 160), interpolation=cv2.INTER_AREA)
+    if ids is not None:
+        scale_x, scale_y = 213.0 / WIDTH, 160.0 / HEIGHT
+        scaled_corners = [c * np.array([scale_x, scale_y], dtype=np.float32) for c in corners]
+        cv2.aruco.drawDetectedMarkers(thumb, scaled_corners, ids)
+    cv2.putText(thumb, cam_name, (6, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
 
-    return detections
+    return detections, thumb
+
 
 
 def read_consistent_state(shm: SharedSimBuffer, data: mujoco.MjData, nq: int, nv: int) -> dict:
@@ -187,6 +190,7 @@ def main():
     last_log = time.perf_counter()
     frames_rendered = 0
     latest_dets = {"down_cam": [], "front_cam": [], "wrist_cam": []}
+    pip_frames = {}  # {"down_cam": thumb, "front_cam": thumb, "wrist_cam": thumb}
 
     log.info(f"Vision ROS Node attached to {SHM_PATH} (viewer={SHOW_VIEWER}, res={WIDTH}x{HEIGHT})")
 
@@ -226,20 +230,29 @@ def main():
                 cmat = quad_cam_mat if cname == "down_cam" else (
                     rover_cam_mat if cname == "front_cam" else wrist_cam_mat
                 )
-                dets = detect_from_camera(
-                    renderer, data, cname, detector,
-                    cmat, dist_coeffs, wtitle
-                )
+                dets, thumb = detect_from_camera(renderer, data, cname, detector, cmat, dist_coeffs)
                 pub.publish(dets)
+                pip_frames[cname] = thumb
                 latest_dets[cname] = dets
                 frames_rendered += 1
                 cam_idx = (cam_idx + 1) % len(cam_names)
 
-                if SHOW_OPENCV_WINDOWS:
-                    cv2.waitKey(1)
-
             if viewer is not None and (now - last_sync >= 1.0 / 30.0):
                 last_sync = now
+                if pip_frames and hasattr(viewer, "set_images"):
+                    vp_w, vp_h = 213, 160
+                    # Query actual framebuffer width from viewer.viewport; fallback to 1920
+                    vp = getattr(viewer, "viewport", None)
+                    win_w = vp.width if (vp is not None and getattr(vp, "width", 0) > 0) else 1920
+                    # Offset 285px from the right edge so it sits cleanly beside the right UI panel
+                    x_pos = max(0, win_w - vp_w - 285)
+                    overlays = []
+                    for idx, key in enumerate(("down_cam", "front_cam", "wrist_cam")):
+                        if key in pip_frames:
+                            rect = mujoco.MjrRect(x_pos, idx * (vp_h + 4), vp_w, vp_h)
+                            overlays.append((rect, pip_frames[key]))
+                    if overlays:
+                        viewer.set_images(overlays)
                 viewer.sync()
 
             if now - last_log >= 2.0:

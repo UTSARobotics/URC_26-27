@@ -3,7 +3,7 @@ import os
 from logging.handlers import RotatingFileHandler
 
 
-def get_sector_logger(sector_name: str, log_dir: str = "logs") -> logging.Logger:
+def get_sector_logger(sector_name: str, log_dir: str = "build/logs") -> logging.Logger:
     os.makedirs(log_dir, exist_ok=True)
     logger = logging.getLogger(f"urc.{sector_name}")
     if logger.handlers:

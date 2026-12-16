@@ -18,11 +18,16 @@
 
         <texture name="aruco_tex3" type="2d" file="aruco_id3.png"/>
         <material name="aruco_mat3" texture="aruco_tex3" texrepeat="1 1" reflectance="0.1"/>
+
+        <hfield name="utah_hfield" file="build/utah_terrain.bin" size="15 15 1.15 0.05"/>
+        <texture name="sand_tex" type="2d" builtin="flat" rgb1="0.76 0.52 0.36" rgb2="0.62 0.38 0.24" width="256" height="256"/>
+        <material name="sand_mat" texture="sand_tex" reflectance="0.15"/>
     </asset>
 
     <worldbody>
-        <light pos="0 0 8" dir="0 0 -1"/>
-        <geom name="floor" type="plane" size="15 15 0.1" rgba="0.78 0.76 0.72 1" friction="1.0 0.005 0.0001"/>
+        <light pos="10 -8 9" dir="-0.6 0.5 -0.65" diffuse="0.95 0.90 0.82" castshadow="true"/>
+        <geom name="floor" type="hfield" hfield="utah_hfield" material="sand_mat" friction="0.65 0.008 0.0005"/>
+
 
         <!-- ================= GROUND ARUCO WAYPOINT MARKERS ================= -->
         <!-- ID 0: North (+3.0m Y in MuJoCo ENU) -->

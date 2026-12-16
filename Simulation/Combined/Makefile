@@ -8,8 +8,10 @@ CXX           := g++
 CXXFLAGS      := -O3 -std=c++17 -Wall -Wextra
 LDFLAGS       := -lpthread -lrt
 
-TARGET        := mujoco_physics_bridge
+BUILD_DIR     := build
+TARGET        := $(BUILD_DIR)/mujoco_physics_bridge
 SRC           := mujoco_physics_bridge.cpp
+TERRAIN_BIN   := $(BUILD_DIR)/utah_terrain.bin
 
 # Auto-detect MuJoCo headers and shared library from the active virtualenv
 MJ_PKG        := $(shell $(PYTHON) -c "import mujoco, os; print(os.path.dirname(mujoco.__file__))" 2>/dev/null)
@@ -18,15 +20,14 @@ MJ_SO         := $(firstword $(wildcard $(MJ_PKG)/libmujoco.so*))
 SPEEDUP       ?= 1
 HEADLESS      ?= 0
 
-.PHONY: all build rebuild run test clean reset-eeprom help
+.PHONY: all compile rebuild run test clean reset-eeprom
 
-test:
-	$(PYTHON) -m pytest -v tests/
+all: compile
 
-all: build
+$(BUILD_DIR):
+	mkdir -p $(BUILD_DIR)/sitl_quad $(BUILD_DIR)/sitl_rover $(BUILD_DIR)/logs
 
-# Compiles automatically only when mujoco_physics_bridge.cpp is newer than the binary
-$(TARGET): $(SRC)
+$(TARGET): $(SRC) | $(BUILD_DIR)
 	@if [ -z "$(MJ_PKG)" ] || [ -z "$(MJ_SO)" ]; then \
 		echo "Error: Could not find MuJoCo Python package in $(PYTHON)"; \
 		exit 1; \
@@ -34,23 +35,27 @@ $(TARGET): $(SRC)
 	@echo "[BUILD] Compiling $(TARGET) against $(MJ_SO)..."
 	$(CXX) $(CXXFLAGS) $(SRC) -I"$(MJ_PKG)/include" "$(MJ_SO)" -Wl,-rpath,"$(MJ_PKG)" $(LDFLAGS) -o $(TARGET)
 
-build: $(TARGET)
+$(TERRAIN_BIN): generate_utah_terrain.py | $(BUILD_DIR)
+	@echo "[BUILD] Generating $(TERRAIN_BIN)..."
+	$(PYTHON) generate_utah_terrain.py "$(TERRAIN_BIN)"
+
+compile: $(TARGET) $(TERRAIN_BIN)
 
 rebuild:
-	rm -f $(TARGET)
-	$(MAKE) $(TARGET)
+	rm -f $(TARGET) $(TERRAIN_BIN)
+	$(MAKE) compile
 
-# Builds if needed, then launches the full simulation stack
-run: $(TARGET)
+run: compile
 	@chmod +x ./start_combined_sim.sh
-	SIM_SPEEDUP=$(SPEEDUP) HEADLESS=$(HEADLESS) ./start_combined_sim.sh
+	BUILD_DIR="$(CURDIR)/$(BUILD_DIR)" SIM_SPEEDUP=$(SPEEDUP) HEADLESS=$(HEADLESS) ./start_combined_sim.sh
 
-# Wipe cached ArduPilot EEPROM files so edits to quad.param / rover.param take effect
+test:
+	$(PYTHON) -m pytest -v tests/
+
 reset-eeprom:
 	@echo "[RESET] Removing cached SITL eeprom.bin files..."
-	rm -f sitl_quad/eeprom.bin sitl_rover/eeprom.bin
+	rm -f $(BUILD_DIR)/sitl_quad/eeprom.bin $(BUILD_DIR)/sitl_rover/eeprom.bin
 
 clean:
-	@echo "[CLEAN] Removing compiled binary, logs, and shared memory..."
-	rm -f $(TARGET) /dev/shm/urc_sim_shm /tmp/urc_active_vehicle
-	rm -rf sitl_quad/ sitl_rover/ logs/
+	@echo "[CLEAN] Removing $(BUILD_DIR)/, shared memory, and lockfiles..."
+	rm -rf $(BUILD_DIR) /dev/shm/urc_sim_shm /tmp/urc_active_vehicle
