@@ -211,3 +211,29 @@ def test_rover_dock_task_transitions_to_hold():
     rover.step_control()
     assert rover.control_mode == "MANUAL"
     assert rover.master.mav.sent_modes[-1] == 4  # HOLD mode ID
+
+def test_auto_usb_servicing_drives_and_holds():
+    rover = RoverController(master=FakeMavlinkMaster(), node=FakeRosNode({}))
+    rover.armed = True
+    rover.ap_mode = "GUIDED"
+
+    assert rover.handle_key(ord("v")) is True
+    assert rover.control_mode == "AUTO_USB_SERVICING"
+
+    rover.pos_ned = (2.15, 2.15, 0.0)
+    rover.step_control()
+    assert rover.control_mode == "MANUAL"
+    assert rover.master.mav.sent_modes[-1] == 4  # HOLD
+
+def test_auto_sample_collect_drives_and_holds():
+    rover = RoverController(master=FakeMavlinkMaster(), node=FakeRosNode({}))
+    rover.armed = True
+    rover.ap_mode = "GUIDED"
+
+    assert rover.handle_key(ord("b")) is True
+    assert rover.control_mode == "AUTO_SAMPLE_COLLECT"
+
+    rover.pos_ned = (-2.45, -2.45, 0.0)
+    rover.step_control()
+    assert rover.control_mode == "MANUAL"
+    assert rover.master.mav.sent_modes[-1] == 4  # HOLD

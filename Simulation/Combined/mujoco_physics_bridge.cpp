@@ -131,9 +131,9 @@ void apply_rover_pwm(const uint16_t* pwms, int count, mjData* d) {
 
 void apply_arm_pose(mjData* d, const double pose[5]) {
     d->ctrl[8]  = std::clamp(pose[0], -2.6, 2.6);
-    d->ctrl[9]  = std::clamp(pose[1], -1.4, 1.4);
-    d->ctrl[10] = std::clamp(pose[2], -2.2, 2.2);
-    d->ctrl[11] = std::clamp(pose[3], -1.8, 1.8);
+    d->ctrl[9]  = std::clamp(pose[1], -1.8, 1.8);
+    d->ctrl[10] = std::clamp(pose[2], -2.4, 2.4);
+    d->ctrl[11] = std::clamp(pose[3], -2.0, 2.0);
     double grip = std::clamp(pose[4], 0.0, 0.035);
     d->ctrl[12] = grip;
     d->ctrl[13] = grip;

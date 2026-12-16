@@ -167,20 +167,20 @@
             </body>
 
             <!-- 5-DOF Robotic Arm + Parallel Gripper -->
-            <body name="arm_base" pos="0.12 -0.03 0.06">
+            <body name="arm_base" pos="0.14 -0.03 0.06">
                 <joint name="arm_yaw" type="hinge" axis="0 0 1" range="-2.6 2.6" damping="1.5"/>
                 <geom type="cylinder" pos="0 0 0.025" size="0.035 0.025" rgba="0.2 0.2 0.22 1" mass="0.25"/>
 
                 <body name="arm_upper" pos="0 0 0.05">
-                    <joint name="arm_shoulder" type="hinge" axis="0 1 0" range="-1.4 1.4" damping="2.0"/>
+                    <joint name="arm_shoulder" type="hinge" axis="0 1 0" range="-1.8 1.8" damping="2.0"/>
                     <geom type="capsule" fromto="0 0 0  0 0 0.22" size="0.022" rgba="0.9 0.55 0.1 1" mass="0.30"/>
 
                     <body name="arm_forearm" pos="0 0 0.22">
-                        <joint name="arm_elbow" type="hinge" axis="0 1 0" range="-2.2 2.2" damping="1.5"/>
-                        <geom type="capsule" fromto="0 0 0  0.20 0 0" size="0.018" rgba="0.25 0.28 0.32 1" mass="0.22"/>
+                        <joint name="arm_elbow" type="hinge" axis="0 1 0" range="-2.4 2.4" damping="1.5"/>
+                        <geom type="capsule" fromto="0 0 0  0.28 0 0" size="0.018" rgba="0.25 0.28 0.32 1" mass="0.22"/>
 
-                        <body name="arm_wrist" pos="0.20 0 0">
-                            <joint name="arm_wrist_pitch" type="hinge" axis="0 1 0" range="-1.8 1.8" damping="1.0"/>
+                        <body name="arm_wrist" pos="0.28 0 0">
+                            <joint name="arm_wrist_pitch" type="hinge" axis="0 1 0" range="-2.0 2.0" damping="1.0"/>
                             <geom type="box" pos="0.025 0 0" size="0.025 0.03 0.02" rgba="0.18 0.18 0.20 1" mass="0.12"/>
                             <camera name="wrist_cam" pos="0.04 0 0.035" euler="0 -90 -90" fovy="70"/>
                             <site name="ee_site" pos="0.09 0 0" size="0.008" rgba="1 0 1 1"/>
@@ -218,9 +218,9 @@
 
         <!-- Indices 8..13: Rover 5-DOF Arm & Parallel Gripper Position Servos -->
         <position name="act_arm_yaw" joint="arm_yaw" kp="25" ctrllimited="true" ctrlrange="-2.6 2.6"/>
-        <position name="act_arm_shoulder" joint="arm_shoulder" kp="45" ctrllimited="true" ctrlrange="-1.4 1.4"/>
-        <position name="act_arm_elbow" joint="arm_elbow" kp="35" ctrllimited="true" ctrlrange="-2.2 2.2"/>
-        <position name="act_arm_wrist" joint="arm_wrist_pitch" kp="20" ctrllimited="true" ctrlrange="-1.8 1.8"/>
+        <position name="act_arm_shoulder" joint="arm_shoulder" kp="45" ctrllimited="true" ctrlrange="-1.8 1.8"/>
+        <position name="act_arm_elbow" joint="arm_elbow" kp="35" ctrllimited="true" ctrlrange="-2.4 2.4"/>
+        <position name="act_arm_wrist" joint="arm_wrist_pitch" kp="20" ctrllimited="true" ctrlrange="-2.0 2.0"/>
         <position name="act_grip_left" joint="grip_left" kp="80" ctrllimited="true" ctrlrange="0.0 0.035"/>
         <position name="act_grip_right" joint="grip_right" kp="80" ctrllimited="true" ctrlrange="0.0 0.035"/>
     </actuator>

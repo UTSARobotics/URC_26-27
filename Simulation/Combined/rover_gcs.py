@@ -43,11 +43,21 @@ MARKER_WAYPOINTS_NED = [
 
 ARM_PRESETS = {
     "STOW":      [0.0, -0.85,  1.45, -0.60, 0.030],
-    "PRE_GRASP": [0.0,  0.35,  0.55, -0.90, 0.035],
-    "USB_ALIGN": [0.0,  0.20,  0.30, -0.50, 0.005],
-    "SOIL_DIG":  [0.0,  0.75,  0.45, -1.20, 0.035],
+    "PRE_GRASP": [0.0,  0.45,  0.45, -0.90, 0.035],
+    "USB_ALIGN": [0.0,  0.25,  0.25, -0.50, 0.005],
+    "SOIL_DIG":  [0.0,  1.25,  0.85, -0.85, 0.035],
     "BIN_DROP":  [2.35, -0.35, 1.15, -0.80, 0.035],
 }
+
+# Task Station Coords
+USB_STATION_NED = (2.15, 2.15)
+SOIL_ZONE_NED = (-2.45, -2.45)
+
+# Wrist-Camera Visual Servoing Gains (wrist_cam: +cam_x right, +cam_y down, +cam_z forward)
+KP_WRIST_YAW = 0.45
+KP_WRIST_VERT = 0.40
+KP_WRIST_DEPTH = 0.35
+
 
 
 class RoverController(BaseVehicleController):
@@ -94,9 +104,9 @@ class RoverController(BaseVehicleController):
             self.arm_preset_name = "CUSTOM"
 
         self.arm_pose[0] = max(-2.6, min(2.6, self.arm_pose[0]))
-        self.arm_pose[1] = max(-1.4, min(1.4, self.arm_pose[1]))
-        self.arm_pose[2] = max(-2.2, min(2.2, self.arm_pose[2]))
-        self.arm_pose[3] = max(-1.8, min(1.8, self.arm_pose[3]))
+        self.arm_pose[1] = max(-1.8, min(1.8, self.arm_pose[1]))
+        self.arm_pose[2] = max(-2.4, min(2.4, self.arm_pose[2]))
+        self.arm_pose[3] = max(-2.0, min(2.0, self.arm_pose[3]))
         self.arm_pose[4] = max(0.0, min(0.035, self.arm_pose[4]))
 
         self.log.info(f"ARM_CMD [{self.arm_preset_name}]: {[round(x, 3) for x in self.arm_pose]}")
@@ -110,6 +120,41 @@ class RoverController(BaseVehicleController):
         self.arm_stage = "WAIT_EKF"
         self.last_cmd_time = 0.0
         self.set_status("Arming rover queued...")
+
+    def _drive_to_ned_point(self, target_n: float, target_e: float, tol_m: float = 0.35) -> tuple[bool, float]:
+        """Drive rover to (target_n, target_e) using latched pivot + proportional steering. Returns (arrived, dist)."""
+        dn = target_n - self.pos_ned[0]
+        de = target_e - self.pos_ned[1]
+        dist = math.hypot(dn, de)
+
+        if dist <= tol_m:
+            self.pivot_dir = 0
+            self.send_body_drive(0.0, 0.0)
+            return True, dist
+
+        desired_yaw = math.atan2(de, dn)
+        yaw_err = wrap_angle(desired_yaw - self.yaw)
+
+        if abs(yaw_err) > math.radians(140.0):
+            if self.pivot_dir == 0:
+                self.pivot_dir = 1 if yaw_err >= 0 else -1
+        elif abs(yaw_err) < math.radians(30.0):
+            self.pivot_dir = 0
+
+        if self.pivot_dir != 0:
+            yaw_cmd = self.pivot_dir * MAX_YAW_RATE * 0.75
+            vx_cmd = 0.0
+        else:
+            yaw_cmd = max(-MAX_YAW_RATE, min(MAX_YAW_RATE, 1.8 * yaw_err))
+            vx_cmd = (
+                min(MAX_FWD_SPEED * 0.75, max(0.30, 0.85 * dist)) * math.cos(yaw_err)
+                if abs(yaw_err) < math.radians(45.0)
+                else 0.0
+            )
+
+        self.send_body_drive(vx_cmd, yaw_cmd)
+        return False, dist
+
 
     def trigger_marker_task(self, req_id: int, task_mode: str, task_label: str):
         if req_id not in self.visible_markers:
@@ -328,6 +373,26 @@ class RoverController(BaseVehicleController):
             self.arm_pose[0] -= 0.10
             self.send_arm_pose()
             return True
+
+        elif key in (ord("v"), ord("V")):
+            self.arm_stage = None
+            self.pivot_dir = 0
+            self.set_ap_mode("GUIDED")
+            self.control_mode = "AUTO_USB_SERVICING"
+            self.task_phase = 0
+            self.task_timer = now
+            self.set_status("[V] Starting Autonomous USB Servicing & Switch Flip...")
+            return True
+        elif key in (ord("b"), ord("B")):
+            self.arm_stage = None
+            self.pivot_dir = 0
+            self.set_ap_mode("GUIDED")
+            self.control_mode = "AUTO_SAMPLE_COLLECT"
+            self.task_phase = 0
+            self.task_timer = now
+            self.set_status("[B] Starting Autonomous Soil/Rock Retrieval...")
+            return True
+
 
         if key in (ord("t"), ord("T")):
             self.start_arming()
@@ -558,6 +623,23 @@ class RoverController(BaseVehicleController):
                     f"Dist: {dist:.2f}m | Hdg err: {math.degrees(yaw_err):+.0f}deg"
                 )
 
+        # Drive to Equipment Servicing Station and HOLD
+        elif self.control_mode == "AUTO_USB_SERVICING":
+            arrived, dist = self._drive_to_ned_point(*USB_STATION_NED, tol_m=0.35)
+            self.status_msg = f"[USB Station] Driving to ({USB_STATION_NED[0]:.2f}N, {USB_STATION_NED[1]:.2f}E) | Dist: {dist:.2f}m"
+            if arrived:
+                self.control_mode = "MANUAL"
+                self.set_ap_mode("HOLD")
+                self.set_status("Arrived at Equipment Servicing Station -> HOLD")
+
+        # Drive to Soil & Rock Sampling Zone and HOLD
+        elif self.control_mode == "AUTO_SAMPLE_COLLECT":
+            arrived, dist = self._drive_to_ned_point(*SOIL_ZONE_NED, tol_m=0.52)
+            self.status_msg = f"[Soil Zone] Driving to ({SOIL_ZONE_NED[0]:.2f}N, {SOIL_ZONE_NED[1]:.2f}E) | Dist: {dist:.2f}m"
+            if arrived:
+                self.control_mode = "MANUAL"
+                self.set_ap_mode("HOLD")
+                self.set_status("Arrived at Soil & Rock Sampling Zone -> HOLD")
 
 def ui_loop(stdscr):
     curses.curs_set(0)
@@ -616,7 +698,7 @@ def ui_loop(stdscr):
                 else:
                     safe_addstr(stdscr, 5, 0, "Tasks: Waiting for bridge telemetry...")
 
-                safe_addstr(stdscr, 7, 0, "Drive: [Start/T] Arm | [1] Man | [2-5] ID0-3 | [6] Tour | [Space] Brake")
+                safe_addstr(stdscr, 7, 0, "Drive: [Start/T] Arm | [1] Man | [2-5] ID0-3 | [6] Tour | [V] AutoUSB | [B] AutoSample")
                 safe_addstr(stdscr, 8, 0, "Arm  : [7] Stow | [8] PreGrasp | [9] USB | [0] Soil | [-] Bin | [G] Grip | [I/K/U/O/J/L] Jog")
                 safe_addstr(stdscr, 9, 0, "Logs : logs/rover_gcs.log")
                 safe_addstr(stdscr, 10, 0, f"Status: {ctrl.status_msg}")
