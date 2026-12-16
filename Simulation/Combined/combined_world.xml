@@ -126,7 +126,8 @@
             <geom name="chassis" type="box" size="0.24 0.16 0.06" rgba="0.85 0.35 0.1 1" mass="4.5"/>
 
             <!-- Roof-mounted ArUco pad for Quadcopter rendezvous/landing -->
-            <geom name="rover_roof_marker" type="box" pos="-0.10 0 0.062" size="0.09 0.09 0.002" material="aruco_mat0" contype="0" conaffinity="0"/>
+            <geom name="roof_marker_pedestal" type="box" pos="-0.15 -0.05 0.095" size="0.095 0.095 0.035" rgba="0.18 0.18 0.20 1" mass="0.1"/>
+            <geom name="rover_roof_marker" type="box" pos="-0.15 -0.05 0.132" size="0.09 0.09 0.002" material="aruco_mat0" contype="0" conaffinity="0"/>
 
             <!-- Rear Sample Cache Bin -->
             <geom name="bin_floor" type="box" pos="-0.18 0.10 0.065" size="0.05 0.05 0.005" rgba="0.2 0.2 0.2 1"/>
